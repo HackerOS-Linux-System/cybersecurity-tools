@@ -1,0 +1,164 @@
+pub struct Topic is
+    pub id: string
+    pub group: string
+    pub title: string
+    pub body: string
+end
+
+fn cat_title(cat: string) -> string is
+    if cat == "host" is return "Host hardening and audit" end
+    if cat == "network" is return "Network and exposure" end
+    if cat == "web" is return "Web and identity" end
+    if cat == "wireless" is return "Wireless" end
+    if cat == "crypto" is return "Crypto and secrets" end
+    if cat == "forensics" is return "Logs and forensics" end
+    if cat == "supply" is return "Supply chain and hygiene" end
+    if cat == "lab" is return "Labs and sandboxes" end
+    return cat
+end
+
+fn lang_title(lang: string) -> string is
+    if lang == "HackerLang" is
+        return "Hacker Lang"
+    end
+    return lang
+end
+
+fn join_lines(items: [string]) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < array_len(items) is
+        if i > 0 is
+            out = out + "\n"
+        end
+        out = out + items[i]
+        i += 1
+    end
+    return out
+end
+
+fn notes_for(name: string) -> string is
+    let ns: [string] = pages::tool_notes()
+    let mut i: int = 0
+    while i < array_len(ns) is
+        let f: [string] = split(ns[i], "\x1f")
+        if f[0] == name is
+            return f[1]
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn tool_body(f: [string], loc: string, registry: [string]) -> string is
+    let mut l: [string] = []
+    l = array_push(l, "# " + f[0])
+    l = array_push(l, f[3] + ".")
+    l = array_push(l, "")
+    l = array_push(l, "## Facts")
+    l = array_push(l, "    category   " + cat_title(f[1]))
+    l = array_push(l, "    language   " + lang_title(f[2]))
+    if loc == "" is
+        l = array_push(l, "    status     not installed  (cybersec update --yes)")
+    else is
+        l = array_push(l, "    status     installed: " + loc)
+    end
+    l = array_push(l, "    run        cybersec " + f[0] + " [args...]")
+    l = array_push(l, "")
+    l = array_push(l, "## Example")
+    l = array_push(l, "$ " + f[4])
+    let notes: string = notes_for(f[0])
+    if notes != "" is
+        l = array_push(l, "")
+        l = array_push(l, "## Usage and notes")
+        let ns: [string] = split(notes, "\n")
+        let mut i: int = 0
+        while i < array_len(ns) is
+            l = array_push(l, "    " + ns[i])
+            i += 1
+        end
+    end
+    if f[2] == "HackerLang" is
+        l = array_push(l, "")
+        l = array_push(l, "! This is a Hacker Lang script: set the @variables at its top, then it is run with hl run (HackerOS).")
+    end
+    l = array_push(l, "")
+    l = array_push(l, "## Help and audit")
+    l = array_push(l, "$ cybersec help " + f[0])
+    l = array_push(l, "$ cybersec info " + f[0])
+    let mut also: [string] = []
+    let mut i: int = 0
+    while i < array_len(registry) is
+        let g: [string] = split(registry[i], "|")
+        if g[1] == f[1] && g[0] != f[0] && array_len(also) < 8 is
+            also = array_push(also, "- " + g[0] + ": " + g[3])
+        end
+        i += 1
+    end
+    if array_len(also) > 0 is
+        l = array_push(l, "")
+        l = array_push(l, "## Same category")
+        i = 0
+        while i < array_len(also) is
+            l = array_push(l, also[i])
+            i += 1
+        end
+    end
+    return join_lines(l)
+end
+
+pub fn build(registry: [string], locate: fn(string) -> string) -> [Topic] is
+    let mut out: [Topic] = []
+    let st: [string] = pages::static_pages()
+    let mut i: int = 0
+    while i < array_len(st) is
+        let f: [string] = split(st[i], "\x1f")
+        out = array_push(out, Topic { id: f[0], group: f[1], title: f[2], body: f[3] })
+        i += 1
+    end
+    i = 0
+    while i < array_len(registry) is
+        let f: [string] = split(registry[i], "|")
+        let loc: string = locate(f[0])
+        out = array_push(out, Topic { id: f[0], group: "Tools", title: f[0] + " · " + f[1] + " · " + f[2], body: tool_body(f, loc, registry) })
+        i += 1
+    end
+    return out
+end
+
+;; indices of the best-matching topics: exact id, exact title, prefix, substring
+pub fn resolve(all: [Topic], query: string) -> [int] is
+    let q: string = to_lower(trim(query))
+    let mut stage: int = 0
+    while stage < 4 is
+        let mut hits: [int] = []
+        let mut i: int = 0
+        while i < array_len(all) is
+            let t: Topic = all[i]
+            let id: string = to_lower(t.id)
+            let title: string = to_lower(t.title)
+            let mut ok: bool = false
+            if stage == 0 && id == q is
+                ok = true
+            end
+            if stage == 1 && title == q is
+                ok = true
+            end
+            if stage == 2 && (starts_with(id, q) || starts_with(title, q)) is
+                ok = true
+            end
+            if stage == 3 && (contains(id, q) || contains(title, q)) is
+                ok = true
+            end
+            if ok is
+                hits = array_push(hits, i)
+            end
+            i += 1
+        end
+        if array_len(hits) > 0 is
+            return hits
+        end
+        stage += 1
+    end
+    return []
+end
