@@ -1,0 +1,253 @@
+use "bit -> tui" from "tui"
+
+;; The interactive viewer: topic list on the left, scrollable page on the right.
+
+struct App is
+    pub topics: [topics::Topic]
+    pub labels: [string]
+    pub list: any
+    pub vp: any
+    pub input: any
+    pub filtering: bool
+    pub help: bool
+    pub width: int
+    pub height: int
+    pub cur: int
+end
+
+fn list_w(width: int) -> int is
+    if width >= 110 is
+        return 36
+    end
+    if width >= 80 is
+        return 28
+    end
+    return 20
+end
+
+fn rows_of(height: int) -> int is
+    let r: int = height - 3
+    if r < 3 is
+        return 3
+    end
+    return r
+end
+
+fn right_w(width: int) -> int is
+    let r: int = width - list_w(width) - 8
+    if r < 10 is
+        return 10
+    end
+    return r
+end
+
+;; exactly `w` x `h` cells
+fn fit(s: string, w: int, h: int) -> string is
+    let lines: [string] = split(s, "\n")
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < h is
+        let mut line: string = ""
+        if i < array_len(lines) is
+            line = tui::pad_right(tui::truncate_str(lines[i], w, "…"), w)
+        else is
+            line = tui::pad_right("", w)
+        end
+        if i > 0 is
+            out = out + "\n"
+        end
+        out = out + line
+        i += 1
+    end
+    return out
+end
+
+fn label_of(t: topics::Topic, w: int) -> string is
+    return t.title
+end
+
+fn index_of_label(labels: [string], label: string) -> int is
+    let mut i: int = 0
+    while i < array_len(labels) is
+        if labels[i] == label is
+            return i
+        end
+        i += 1
+    end
+    return -1
+end
+
+;; re-render the current page for the current size
+fn show(app: App) -> App is
+    let mut m: App = app
+    let rw: int = right_w(m.width)
+    let rows: int = rows_of(m.height)
+    let mut vp: any = tui::viewport_set_size(m.vp, rw, rows)
+    if m.cur >= 0 is
+        let t: topics::Topic = m.topics[m.cur]
+        vp = tui::viewport_set_content(vp, render::render(t.body, rw - 1, true))
+    else is
+        vp = tui::viewport_set_content(vp, "No topic matches the filter.")
+    end
+    m.vp = vp
+    m.list = tui::list_set_height(m.list, rows)
+    return m
+end
+
+;; follow the list cursor
+fn sync(app: App) -> App is
+    let mut m: App = app
+    let sel: string = tui::list_selected(m.list)
+    let idx: int = if sel == "" then -1 else index_of_label(m.labels, sel) end
+    if idx != m.cur is
+        m.cur = idx
+        return show(m)
+    end
+    return m
+end
+
+fn quit_cmd(m: App) -> (any, fn() -> any) is
+    return (m, tui::cmd_quit())
+end
+
+fn update(model_any: any, msg: any) -> (any, fn() -> any) is
+    let mut m: App = model_any
+    if tui::is_ctrl_c(msg) is
+        return quit_cmd(m)
+    end
+    if tui::msg_is_resize(msg) is
+        m.width = tui::msg_width(msg)
+        m.height = tui::msg_height(msg)
+        m.cur = -2
+        return (sync(m), tui::cmd_none())
+    end
+    if !tui::msg_is_any_key(msg) is
+        return (m, tui::cmd_none())
+    end
+    let key: string = tui::msg_key(msg)
+    let page: int = rows_of(m.height) - 1
+
+    if m.filtering is
+        if key == "enter" is
+            m.filtering = false
+            m.input = tui::textinput_focus(m.input, false)
+        else if key == "esc" is
+            m.filtering = false
+            m.input = tui::textinput_reset(tui::textinput_focus(m.input, false))
+            m.list = tui::list_set_filter(m.list, "")
+        else is
+            m.input = tui::textinput_update(m.input, msg)
+            m.list = tui::list_set_filter(m.list, tui::textinput_value(m.input))
+        end
+        return (sync(m), tui::cmd_none())
+    end
+    if m.help is
+        m.help = false
+        if key == "q" is
+            return quit_cmd(m)
+        end
+        return (m, tui::cmd_none())
+    end
+    if key == "q" is
+        return quit_cmd(m)
+    end
+    if key == "esc" is
+        if tui::list_filter_text(m.list) != "" is
+            m.input = tui::textinput_reset(m.input)
+            m.list = tui::list_set_filter(m.list, "")
+            return (sync(m), tui::cmd_none())
+        end
+        return quit_cmd(m)
+    end
+    if key == "?" is
+        m.help = true
+        return (m, tui::cmd_none())
+    end
+    if key == "/" is
+        m.filtering = true
+        m.input = tui::textinput_focus(m.input, true)
+        return (m, tui::cmd_none())
+    end
+    if key == "up" || key == "k" is
+        m.list = tui::list_update(m.list, tui::key_msg("up"))
+        return (sync(m), tui::cmd_none())
+    end
+    if key == "down" || key == "j" is
+        m.list = tui::list_update(m.list, tui::key_msg("down"))
+        return (sync(m), tui::cmd_none())
+    end
+    if key == "home" || key == "end" is
+        m.list = tui::list_update(m.list, msg)
+        return (sync(m), tui::cmd_none())
+    end
+    if key == "pgup" || key == "b" || key == "ctrl+u" is
+        m.vp = tui::viewport_scroll(m.vp, 0 - page)
+        return (m, tui::cmd_none())
+    end
+    if key == "pgdown" || key == "space" || key == "ctrl+d" is
+        m.vp = tui::viewport_scroll(m.vp, page)
+        return (m, tui::cmd_none())
+    end
+    if key == "g" is
+        m.vp = tui::viewport_scroll(m.vp, 0 - 100000)
+        return (m, tui::cmd_none())
+    end
+    if key == "G" is
+        m.vp = tui::viewport_scroll(m.vp, 100000)
+        return (m, tui::cmd_none())
+    end
+    return (m, tui::cmd_none())
+end
+
+fn view(model_any: any) -> string is
+    let m: App = model_any
+    if m.width < 40 || m.height < 8 is
+        return "terminal too small (need 40x8)"
+    end
+    let lw: int = list_w(m.width)
+    let rw: int = right_w(m.width)
+    let rows: int = rows_of(m.height)
+    let n: int = tui::list_len(m.list)
+    let left: string = tui::box_titled("Topics " + to_string(n) + "/" + to_string(array_len(m.topics)), fit(tui::list_view(m.list), lw, rows), "rounded", if m.filtering then "yellow" else "cyan" end)
+    let mut title: string = "docs"
+    let mut body: string = tui::viewport_view(m.vp)
+    let mut pct: string = ""
+    if m.cur >= 0 is
+        let t: topics::Topic = m.topics[m.cur]
+        title = t.id
+        pct = to_string(tui::viewport_scroll_percent(m.vp)) + "%"
+    end
+    if m.help is
+        title = "keys"
+        body = tui::help_view_width(["up/down j/k", "PgUp/PgDn b/space", "g/G", "/", "esc", "?", "q"], ["topic", "scroll", "top/bottom", "filter", "clear/quit", "this help", "quit"], rw)
+    end
+    let right: string = tui::box_titled(title, fit(body, rw, rows), "rounded", "cyan")
+    let mut status: string = ""
+    if m.filtering is
+        status = "filter: " + tui::textinput_view(m.input) + "   enter keep · esc clear"
+    else is
+        status = "↑↓ topic  PgUp/PgDn scroll  / filter  ? keys  q quit"
+    end
+    return tui::join_horizontal([left, right], 0) + "\n" + tui::statusbar(status, pct, m.width)
+end
+
+pub fn run(all: [topics::Topic], start: int) -> int is
+    let w0: int = 110
+    let mut labels: [string] = []
+    let mut i: int = 0
+    while i < array_len(all) is
+        labels = array_push(labels, label_of(all[i], list_w(w0)))
+        i += 1
+    end
+    let mut list: any = tui::list_new(labels)
+    list = tui::list_set_cursor(list, start)
+    let mut input: any = tui::textinput_new("type to filter")
+    input = tui::textinput_set_prompt(input, "")
+    let app: App = App { topics: all, labels: labels, list: list, vp: tui::viewport_new(60, 20), input: input, filtering: false, help: false, width: 0, height: 0, cur: -1 }
+    let init = || -> any is
+        return app
+    end
+    let opts: any = tui::options_title(tui::options_tick_ms(tui::options_new(), 200), "cybersec docs")
+    tui::run_with(init, update, view, opts)
+    return 0
+end
