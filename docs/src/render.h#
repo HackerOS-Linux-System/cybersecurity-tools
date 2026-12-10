@@ -1,0 +1,108 @@
+use "bit -> tui" from "tui"
+
+;; Page markup -> text.
+;;   # heading   ## subheading   $ command   - bullet   ! note
+;;   four leading spaces = verbatim block, anything else = a wrapped paragraph.
+
+fn paint(kind: string, text: string, color: bool) -> string is
+    if !color is
+        return text
+    end
+    let mut st: any = tui::style_new()
+    if kind == "h1" is
+        st = tui::style_bold(tui::style_fg(st, "cyan"), true)
+    else if kind == "h2" is
+        st = tui::style_bold(tui::style_fg(st, "bright_white"), true)
+    else if kind == "cmd" is
+        st = tui::style_fg(st, "green")
+    else if kind == "prompt" is
+        st = tui::style_fg(st, "bright_black")
+    else if kind == "note" is
+        st = tui::style_fg(st, "yellow")
+    else if kind == "dim" is
+        st = tui::style_fg(st, "bright_black")
+    else is
+        return text
+    end
+    return tui::style_render(st, text)
+end
+
+fn rule(n: int) -> string is
+    let mut s: string = ""
+    let mut i: int = 0
+    while i < n is
+        s = s + "─"
+        i += 1
+    end
+    return s
+end
+
+fn wrapped(text: string, width: int) -> [string] is
+    return split(tui::wrap_text(text, width), "\n")
+end
+
+fn clip(s: string, width: int, color: bool) -> string is
+    if !color is
+        return s
+    end
+    return tui::truncate_str(s, width, "…")
+end
+
+pub fn render(body: string, width: int, color: bool) -> string is
+    let w: int = if width < 20 then 20 else width end
+    let lines: [string] = split(body, "\n")
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(lines) is
+        let l: string = lines[i]
+        if starts_with(l, "# ") is
+            let t: string = string_slice(l, 2, string_len(l))
+            out = array_push(out, paint("h1", clip(t, w, color), color))
+            out = array_push(out, paint("dim", rule(if string_len(t) > w then w else string_len(t) end), color))
+        else if starts_with(l, "## ") is
+            out = array_push(out, paint("h2", clip(string_slice(l, 3, string_len(l)), w, color), color))
+        else if starts_with(l, "$ ") is
+            out = array_push(out, paint("prompt", "$ ", color) + paint("cmd", clip(string_slice(l, 2, string_len(l)), w - 2, color), color))
+        else if starts_with(l, "- ") is
+            let ws: [string] = wrapped(string_slice(l, 2, string_len(l)), w - 4)
+            let mut j: int = 0
+            while j < array_len(ws) is
+                if j == 0 is
+                    out = array_push(out, "  • " + ws[j])
+                else is
+                    out = array_push(out, "    " + ws[j])
+                end
+                j += 1
+            end
+        else if starts_with(l, "! ") is
+            let ws: [string] = wrapped(string_slice(l, 2, string_len(l)), w - 2)
+            let mut j: int = 0
+            while j < array_len(ws) is
+                out = array_push(out, paint("note", "▌ " + ws[j], color))
+                j += 1
+            end
+        else if starts_with(l, "    ") is
+            out = array_push(out, clip(l, w, color))
+        else if l == "" is
+            out = array_push(out, "")
+        else is
+            let ws: [string] = wrapped(l, w)
+            let mut j: int = 0
+            while j < array_len(ws) is
+                out = array_push(out, ws[j])
+                j += 1
+            end
+        end
+        i += 1
+    end
+    let mut s: string = ""
+    i = 0
+    while i < array_len(out) is
+        if i > 0 is
+            s = s + "\n"
+        end
+        s = s + out[i]
+        i += 1
+    end
+    return s
+end
