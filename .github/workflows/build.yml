@@ -1,1 +1,139 @@
+name: Build pack.tar.gz
 
+# Installs the whole HackerOS toolchain, builds every tool of this repository from
+# source and packs the results into ONE archive: pack.tar.gz
+#   - 22 H# tools (bit build)                     static binaries
+#   - 14 HackerScript tools (hackerc -> cargo)    static musl binaries
+#   -  3 Hacker Lang tools                        <tool>.hl scripts (run by `hl` on HackerOS)
+#   -  cybersec (wrapper/cybersec.h#)             the one-command launcher, with the docs viewer
+#      (docs/, H# + the bit.io tui library, fetched by bit) linked in
+# The archive layout is flat (binaries at the top level), which is what
+# scripts/for-editions/install.lua expects.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Publish pack.tar.gz as a GitHub release (needs a tag name below)"
+        type: boolean
+        default: false
+      tag:
+        description: "Release tag, e.g. v0.3.0"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  HACKEROS_ORG: https://github.com/HackerOS-Linux-System
+  RUST_TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  build:
+    name: Build and pack
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential g++ git curl ca-certificates pkg-config binutils file musl-tools
+
+      - name: Install Rust (musl target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ env.RUST_TARGET }}
+
+      - name: Install H#, bit and hackerc (latest GitHub releases)
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/hackeros-bin"
+          fetch() {  # repo asset
+            curl -fsSL --retry 5 --retry-delay 3 -o "$HOME/hackeros-bin/$2" \
+              "$HACKEROS_ORG/$1/releases/latest/download/$2"
+            chmod +x "$HOME/hackeros-bin/$2"
+          }
+          fetch H-Sharp     hsharp
+          fetch bit         bit
+          fetch HackerScript hackerc
+          ln -sf hsharp "$HOME/hackeros-bin/h#"
+          echo "$HOME/hackeros-bin" >> "$GITHUB_PATH"
+
+      - name: Install the H# standard library
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "$HACKEROS_ORG/H-Sharp.git" "$RUNNER_TEMP/H-Sharp"
+          sudo mkdir -p "/usr/lib/HackerOS/H#"
+          sudo rm -rf "/usr/lib/HackerOS/H#/std"
+          sudo cp -a "$RUNNER_TEMP/H-Sharp/std" "/usr/lib/HackerOS/H#/std"
+
+      - name: Fetch HackerScript libs (std for `get <std:...>`)
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "$HACKEROS_ORG/HackerScript.git" "$RUNNER_TEMP/HackerScript"
+          rm -rf libs
+          cp -a "$RUNNER_TEMP/HackerScript/libs" ./libs
+
+      - name: Show toolchain versions
+        run: |
+          h# --version
+          bit --version
+          hackerc --version
+          cargo --version
+          g++ --version | head -1
+
+      - name: Build all tools and create pack.tar.gz
+        env:
+          DIST: ${{ github.workspace }}/dist
+        run: bash scripts/ci/build-pack.sh
+
+      - name: Verify the pack
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/verify"
+          tar -xzf pack.tar.gz -C "$RUNNER_TEMP/verify"
+          cd "$RUNNER_TEMP/verify"
+          for need in cybersec hct csec; do test -x "$need" || { echo "missing $need in pack"; exit 1; }; done
+          echo "files in pack: $(ls | wc -l)"
+          # native binaries must be static (portable across HackerOS editions)
+          for f in $(ls | grep -v -E '\.hl$|MANIFEST.txt'); do
+            if ldd "$f" 2>&1 | grep -q "=>"; then echo "dynamic binary: $f"; ldd "$f"; exit 1; fi
+          done
+          CYBERSEC_BIN_DIR="$PWD" ./cybersec version
+          CYBERSEC_BIN_DIR="$PWD" ./cybersec list --installed | tail -3
+          CYBERSEC_BIN_DIR="$PWD" ./cybersec docs --list | wc -l
+          CYBERSEC_BIN_DIR="$PWD" ./cybersec docs --text audit | head -5
+          ./hashkit hash sha256 abc
+
+      - name: Upload pack.tar.gz
+        uses: actions/upload-artifact@v4
+        with:
+          name: pack
+          path: |
+            pack.tar.gz
+            pack.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.release && inputs.tag != '')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+          name: cybersecurity-tools ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag }}
+          files: |
+            pack.tar.gz
+            pack.tar.gz.sha256
+          generate_release_notes: true
