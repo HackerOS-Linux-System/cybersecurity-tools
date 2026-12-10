@@ -14,6 +14,8 @@
 
 [build]
 -> link => static
+-> native => mkdir -p native/build && cc -O2 -fPIC -c native/eivnet.c -o native/build/eivnet.o && ar rcs native/build/libeivnet.a native/build/eivnet.o
+-> native-lib-path => native/build
 
 [default-build]
 -> profile => release
