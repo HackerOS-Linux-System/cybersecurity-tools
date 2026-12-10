@@ -1,1 +1,22 @@
+[package]
+-> name        => docs
+-> version     => 0.3.0
+-> description => Interactive documentation viewer for cybersecurity-tools (H# + the bit.io tui library). Linked into the cybersec binary: `cybersec docs`.
+-> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
+-> license     => Apache-2.0
+-> lang        => h#
 
+[edition]
+-> edition => 2026
+
+[layout]
+-> src => src
+
+[build]
+-> link => static
+
+[lib]
+-> output => hlib
+
+[dependencies]
+-> tui => newest
