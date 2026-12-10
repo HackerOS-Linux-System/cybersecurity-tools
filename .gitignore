@@ -1,2 +1,11 @@
 build/
 .cache/
+
+# kopia z HackerScript, pobierana w CI
+libs/
+dist/
+pack.tar.gz
+pack.tar.gz.sha256
+cache/
+.bit/
+*.hlib
