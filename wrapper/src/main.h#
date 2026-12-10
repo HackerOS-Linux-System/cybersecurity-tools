@@ -1,1 +1,975 @@
+using "2026"
+use "bit -> docs" from "docs"
+;; ── cybersec prelude — shared helpers (HackerOS cybersecurity-tools 0.3) ─────
+;; Authorized testing only: run these tools against systems you own or are
+;; explicitly permitted to assess.
 
+fn sh(cmd: string) -> string is
+    return trim(shell(cmd))
+end
+
+fn have_cmd(name: string) -> bool is
+    return sh("command -v " + shquote(name) + " >/dev/null 2>&1 && echo y || echo n") == "y"
+end
+
+fn arg_has(args: [string], flag: string) -> bool is
+    let mut i: int = 1
+    while i < array_len(args) is
+        if args[i] == flag is
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+;; --key=value  or  --key value
+fn arg_val(args: [string], key: string, dflt: string) -> string is
+    let pre: string = key + "="
+    let mut i: int = 1
+    while i < array_len(args) is
+        let a: string = args[i]
+        if starts_with(a, pre) is
+            return string_slice(a, string_len(pre), string_len(a))
+        end
+        if a == key && i + 1 < array_len(args) is
+            return args[i + 1]
+        end
+        i += 1
+    end
+    return dflt
+end
+
+;; n-th positional argument (1-based, flags and their values are not skipped
+;; smartly: a positional is any arg that does not start with "-")
+fn positional(args: [string], n: int) -> string is
+    let mut seen: int = 0
+    let mut i: int = 1
+    while i < array_len(args) is
+        let a: string = args[i]
+        if !starts_with(a, "-") is
+            seen += 1
+            if seen == n is
+                return a
+            end
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn banner(name: string, ver: string, desc: string) is
+    write("")
+    write(cyan_text("  ▌ " + name) + dim_text("  v" + ver + "  ·  " + desc))
+    write(dim_text("  " + string_repeat("─", 58)))
+end
+
+fn ok_line(msg: string) -> int is
+    write("  " + green_text("PASS") + "  " + msg)
+    return 0
+end
+
+fn warn_line(msg: string) -> int is
+    write("  " + yellow_text("WARN") + "  " + msg)
+    return 1
+end
+
+fn bad_line(msg: string) -> int is
+    write("  " + red_text("FAIL") + "  " + msg)
+    return 2
+end
+
+fn info_line(msg: string) is
+    write("  " + cyan_text("INFO") + "  " + msg)
+end
+
+;; severity accumulator: 0 ok, 1 warn, 2 fail  → counts
+fn tally(sev: int, warns: int, fails: int) -> [int] is
+    let mut w: int = warns
+    let mut f: int = fails
+    if sev == 1 is
+        w += 1
+    end
+    if sev == 2 is
+        f += 1
+    end
+    return [w, f]
+end
+
+fn summary(tool: string, checks: int, warns: int, fails: int) -> int is
+    write(dim_text("  " + string_repeat("─", 58)))
+    let line: string = tool + ": " + to_string(checks) + " checks, " + to_string(warns) + " warnings, " + to_string(fails) + " failures"
+    if fails > 0 is
+        write("  " + red_text(line))
+        return 2
+    end
+    if warns > 0 is
+        write("  " + yellow_text(line))
+        return 1
+    end
+    write("  " + green_text(line))
+    return 0
+end
+
+fn read_or(path: string, dflt: string) -> string is
+    if fs_exists(path) is
+        return fs_read(path)
+    end
+    return dflt
+end
+
+fn home_dir() -> string is
+    return env_home()
+end
+
+fn state_dir(tool: string) -> string is
+    let d: string = home_dir() + "/.hackeros/" + tool
+    fs_mkdir_all(d)
+    return d
+end
+
+;; ═════════════════════════════════════════════════════════════════════════════
+;; cybersec — one command for the whole HackerOS cybersecurity-tools suite
+;;
+;;   cybersec                          dashboard (what is installed, quick start)
+;;   cybersec list [--cat=C] [--lang=L] [--installed|--missing]
+;;   cybersec categories | search <word> | info <tool> | which <tool>
+;;   cybersec <tool> [args...]         run any tool of the suite
+;;   cybersec run <tool> [args...]     the same, explicit form
+;;   cybersec help <tool>              the tool's own help (`<tool> --help`)
+;;   cybersec audit [profile] [--target=HOST] [--url=URL] [--report=FILE]
+;;                  [--quiet] [--fail-on=warn|fail]
+;;   cybersec doctor                   installed tools + external dependencies
+;;   cybersec docs [topic|--list|--text T|--all]   interactive documentation (H# + tui)
+;;   cybersec completion <bash|zsh>    shell completion script
+;;   cybersec update [--default] [--version=TAG] [--yes]
+;;   cybersec version
+;;
+;; Exit status of `cybersec <tool> ...` is the exit status of the tool.
+;; Exit status of `cybersec audit`: 0 all PASS, 1 warnings, 2 failures
+;; (see --fail-on).
+;; Authorised testing only: run these tools against systems you own or are
+;; explicitly permitted to assess.
+;; ═════════════════════════════════════════════════════════════════════════════
+
+extern static [c] is
+    fn system(cmd: string) -> int
+end
+
+fn cs_version() -> string is
+    return "0.3.0"
+end
+
+fn repo_url() -> string is
+    return "https://github.com/HackerOS-Linux-System/cybersecurity-tools"
+end
+
+;; name|category|language|description|example
+fn registry() -> [string] is
+    return [
+        "sysharden|host|H#|Linux kernel / network / account / file-permission hardening audit|sysharden --fix-hints",
+        "sshaudit|host|H#|sshd configuration hardening audit|sshaudit --config=/etc/ssh/sshd_config",
+        "userguard|host|H#|local accounts audit: UID 0, empty passwords, sudoers, key files|userguard",
+        "suidscan|host|H#|SUID/SGID, file capabilities and world-writable audit with baseline diff|suidscan scan --baseline",
+        "fwcheck|host|H#|firewall audit: nftables / iptables / ufw / firewalld policy|fwcheck",
+        "fim|host|H#|file integrity monitor (SHA-256 manifests)|fim init /etc && fim check /etc",
+        "secretscan|host|H#|leaked-credential scanner, matches are masked|secretscan ./project",
+        "ratrace|host|HackerScript|process and autostart anomaly hunter|ratrace --top=15",
+        "cronaudit|host|HackerScript|crontab and systemd timer hygiene|cronaudit",
+        "portwatch|network|H#|TCP port scanner with baseline diff|portwatch scan 192.168.1.10 --ports=top",
+        "netwatch|network|H#|live connections and listening sockets watchdog|netwatch watch --secs=5",
+        "tlscheck|network|H#|TLS certificate and protocol audit|tlscheck example.com:443",
+        "rip|network|H#|IPv4 / CIDR calculator and DNS helper|rip cidr 10.0.0.0/24",
+        "eiv|network|H#|SCADA / IoT / Web3 reconnaissance scanner|eiv --module=scada --target=10.0.0.0/24",
+        "netmap|network|HackerScript|LAN host discovery and light service sketch (ARP + TCP)|netmap scan --cidr=192.168.1.0/24",
+        "dnsshield|network|HackerScript|DNS resolution sanity checks and DNS-over-HTTPS lookups|dnsshield doh example.com",
+        "walldesign|network|HackerScript|nftables ruleset generator and linter|walldesign gen --allow=22,443",
+        "hdrcheck|web|H#|HTTP security headers and cookie audit|hdrcheck https://example.com",
+        "phishcheck|web|H#|URL and e-mail header phishing heuristics|phishcheck url http://paypa1.example",
+        "robotsaudit|web|HackerScript|robots.txt / security.txt exposure checker|robotsaudit https://example.com",
+        "jwtinspect|web|HackerScript|JWT decoder and risky-claim checker (no signature check)|jwtinspect <token>",
+        "typosquat|web|HackerScript|lookalike-domain generator and resolver check|typosquat check example.com",
+        "jam|wireless|H#|Wi-Fi deauthentication-flood DETECTOR (defensive)|sudo jam watch --iface=wlan0mon",
+        "wificheck|wireless|H#|Wi-Fi / access-point configuration sanity check|wificheck --iface=wlan0",
+        "hashkit|crypto|H#|hashes, HMAC, file verification, entropy, hash identification|hashkit hash sha256 hello",
+        "cryptolab|crypto|HackerScript|AES-256-GCM encryption lab on top of OpenSSL|cryptolab enc secret.txt",
+        "passforge|crypto|HackerScript|policy-driven password and passphrase generator / checker|passforge gen --length=24",
+        "hashverify|crypto|HackerLang|directory checksum manifest (SHA-256)|hashverify",
+        "logsift|forensics|H#|SSH brute-force and web access log analyzer|logsift auth --threshold=5",
+        "eiq|forensics|H#|Everywhere Is Quiet: log-tampering / anti-forensics detector|sudo eiq scan --fail-on=high",
+        "pcapstat|forensics|HackerLang|packet-capture statistics: protocols and top talkers|pcapstat",
+        "zipbomb-check|forensics|HackerLang|archive expansion-ratio / zip-bomb detector|zipbomb-check",
+        "cveradar|supply|HackerScript|installed packages checked against advisories|cveradar scan",
+        "licwatch|supply|HackerScript|open-source license and SBOM summary of a source tree|licwatch ./project",
+        "dockerlint|supply|HackerScript|Dockerfile security linter|dockerlint ./Dockerfile",
+        "backupaudit|supply|HackerScript|backup existence, freshness and encryption audit|backupaudit /srv/backup --max-age-hours=26",
+        "hct|lab|H#|containerised tool manager: metasploit, nmap, kali ... like native tools|hct install nmap --shim",
+        "bph|lab|H#|containerised pentest lab (Kali / BlackArch) with own-tools|bph init kali",
+        "eic|lab|H#|Isolation Cell: sandbox for running untrusted binaries|eic --trace --run ./sample.bin"
+    ]
+end
+
+fn categories() -> [string] is
+    return ["host|Host hardening and audit", "network|Network and exposure", "web|Web and identity", "wireless|Wireless", "crypto|Crypto and secrets", "forensics|Logs and forensics", "supply|Supply chain and hygiene", "lab|Labs and sandboxes"]
+end
+
+fn cat_title(cat: string) -> string is
+    let cs: [string] = categories()
+    let mut i: int = 0
+    while i < array_len(cs) is
+        let f: [string] = split(cs[i], "|")
+        if f[0] == cat is
+            return f[1]
+        end
+        i += 1
+    end
+    return cat
+end
+
+fn lang_tag(lang: string) -> string is
+    if lang == "H#" is
+        return cyan_text("[H#]")
+    end
+    if lang == "HackerScript" is
+        return yellow_text("[HS]")
+    end
+    return "\x1b[35m[HL]\x1b[0m"
+end
+
+fn find_tool(name: string) -> [string] is
+    let reg: [string] = registry()
+    let mut i: int = 0
+    while i < array_len(reg) is
+        let f: [string] = split(reg[i], "|")
+        if f[0] == name is
+            return f
+        end
+        i += 1
+    end
+    return []
+end
+
+;; ── locating binaries ────────────────────────────────────────────────────────
+
+fn self_dir(args: [string]) -> string is
+    let a0: string = args[0]
+    let mut p: string = a0
+    if !contains(a0, "/") is
+        p = sh("command -v " + shquote(a0) + " 2>/dev/null")
+    end
+    if p == "" is
+        return ""
+    end
+    return sh("dirname \"$(readlink -f " + shquote(p) + " 2>/dev/null || echo " + shquote(p) + ")\"")
+end
+
+fn search_dirs(args: [string]) -> [string] is
+    let mut d: [string] = []
+    let sd: string = self_dir(args)
+    if sd != "" is
+        d = array_push(d, sd)
+    end
+    let env_dir: string = sh("printf %s \"$CYBERSEC_BIN_DIR\"")
+    if env_dir != "" is
+        d = array_push(d, env_dir)
+    end
+    d = array_push(d, "/usr/local/bin")
+    d = array_push(d, "/usr/bin")
+    d = array_push(d, "/usr/local/share/hackeros/cybersecurity-tools")
+    d = array_push(d, "/usr/share/hackeros/cybersecurity-tools")
+    d = array_push(d, home_dir() + "/.local/bin")
+    d = array_push(d, home_dir() + "/.hackeros/bin")
+    return d
+end
+
+;; path of an executable (or of a Hacker Lang script `<tool>.hl`), "" when absent
+fn locate(args: [string], name: string) -> string is
+    let dirs: [string] = search_dirs(args)
+    let mut i: int = 0
+    while i < array_len(dirs) is
+        let c1: string = dirs[i] + "/" + name
+        if fs_is_file(c1) && sh("test -x " + shquote(c1) + " && echo y || echo n") == "y" is
+            return c1
+        end
+        let c2: string = dirs[i] + "/" + name + ".hl"
+        if fs_is_file(c2) is
+            return c2
+        end
+        i += 1
+    end
+    let w: string = sh("command -v " + shquote(name) + " 2>/dev/null")
+    if w != "" && !starts_with(w, "alias") is
+        return w
+    end
+    return sh("command -v " + shquote("csec-" + name) + " 2>/dev/null")
+end
+
+;; exit status of system(): high byte = exit code, low bits = signal
+fn decode_status(st: int) -> int is
+    if st < 0 is
+        return 127
+    end
+    if st % 256 == 0 is
+        return st / 256
+    end
+    return 128 + st % 128
+end
+
+fn tool_cmdline(path: string, rest: [string]) -> string is
+    let mut line: string = shquote(path)
+    if ends_with(path, ".hl") is
+        line = "hl run " + shquote(path)
+    end
+    let mut i: int = 0
+    while i < array_len(rest) is
+        line = line + " " + shquote(rest[i])
+        i += 1
+    end
+    return line
+end
+
+fn join(items: [string], sep: string) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < array_len(items) is
+        if i > 0 is
+            out = out + sep
+        end
+        out = out + items[i]
+        i += 1
+    end
+    return out
+end
+
+fn docs_locate(name: string) -> string is
+    return locate(env_args(), name)
+end
+
+fn tail_from(args: [string], from: int) -> [string] is
+    let mut out: [string] = []
+    let mut i: int = from
+    while i < array_len(args) is
+        out = array_push(out, args[i])
+        i += 1
+    end
+    return out
+end
+
+fn run_tool(args: [string], name: string, rest: [string]) -> int is
+    let f: [string] = find_tool(name)
+    if array_len(f) == 0 is
+        write(red_text("error:") + " unknown tool or command '" + name + "' — see: cybersec list")
+        return 2
+    end
+    let path: string = locate(args, name)
+    if path == "" is
+        write(red_text("error:") + " '" + name + "' is not installed (see: cybersec doctor)")
+        if f[1] == "lab" || name == "hct" is
+            write(dim_text("  install the suite:  cybersec update --yes"))
+        else is
+            write(dim_text("  install the suite:  cybersec update --yes   |   or build it: see " + repo_url()))
+        end
+        return 127
+    end
+    if ends_with(path, ".hl") && !have_cmd("hl") is
+        write(red_text("error:") + " '" + name + "' is a Hacker Lang script and needs `hl` (HackerOS)")
+        return 127
+    end
+    return decode_status(system(tool_cmdline(path, rest)))
+end
+
+;; ── list / info / search ─────────────────────────────────────────────────────
+
+fn installed_mark(args: [string], name: string) -> string is
+    if locate(args, name) != "" is
+        return green_text("●")
+    end
+    return dim_text("○")
+end
+
+fn tool_row(args: [string], f: [string]) is
+    write("  " + installed_mark(args, f[0]) + " " + lang_tag(f[2]) + " " + bold(string_pad_right(f[0], 15)) + f[3])
+end
+
+fn cmd_list(args: [string]) is
+    let want_cat: string = arg_val(args, "--cat", "")
+    let want_lang: string = to_lower(arg_val(args, "--lang", ""))
+    let only_inst: bool = arg_has(args, "--installed")
+    let only_miss: bool = arg_has(args, "--missing")
+    let reg: [string] = registry()
+    banner("cybersec list", cs_version(), to_string(array_len(reg)) + " tools   ● installed  ○ missing")
+    let cs: [string] = categories()
+    let mut shown: int = 0
+    let mut c: int = 0
+    while c < array_len(cs) is
+        let cf: [string] = split(cs[c], "|")
+        if want_cat == "" || want_cat == cf[0] is
+            let mut header_done: bool = false
+            let mut i: int = 0
+            while i < array_len(reg) is
+                let f: [string] = split(reg[i], "|")
+                let mut keep: bool = f[1] == cf[0]
+                if keep && want_lang != "" && to_lower(f[2]) != want_lang && !(want_lang == "hs" && f[2] == "HackerScript") && !(want_lang == "hl" && f[2] == "HackerLang") is
+                    keep = false
+                end
+                let inst: bool = locate(args, f[0]) != ""
+                if keep && only_inst && !inst is
+                    keep = false
+                end
+                if keep && only_miss && inst is
+                    keep = false
+                end
+                if keep is
+                    if !header_done is
+                        write("")
+                        write(bold("  " + cf[1]))
+                        header_done = true
+                    end
+                    tool_row(args, f)
+                    shown += 1
+                end
+                i += 1
+            end
+        end
+        c += 1
+    end
+    write("")
+    write(dim_text("  " + to_string(shown) + " shown — cybersec info <tool> for details"))
+end
+
+fn cmd_categories() is
+    banner("cybersec categories", cs_version(), "")
+    let cs: [string] = categories()
+    let reg: [string] = registry()
+    let mut c: int = 0
+    while c < array_len(cs) is
+        let cf: [string] = split(cs[c], "|")
+        let mut n: int = 0
+        let mut i: int = 0
+        while i < array_len(reg) is
+            let f: [string] = split(reg[i], "|")
+            if f[1] == cf[0] is
+                n += 1
+            end
+            i += 1
+        end
+        write("  " + bold(string_pad_right(cf[0], 11)) + string_pad_right(cf[1], 32) + dim_text(to_string(n) + " tools"))
+        c += 1
+    end
+    write("")
+    write(dim_text("  cybersec list --cat=<name>"))
+end
+
+fn cmd_info(args: [string], name: string) -> int is
+    let f: [string] = find_tool(name)
+    if array_len(f) == 0 is
+        write(red_text("error:") + " unknown tool '" + name + "' — see: cybersec list")
+        return 2
+    end
+    let path: string = locate(args, name)
+    write("")
+    write("  " + bold(f[0]) + "  " + lang_tag(f[2]) + "  " + dim_text(cat_title(f[1])))
+    write("  " + f[3])
+    write("")
+    write("  " + dim_text("example   ") + f[4])
+    if path == "" is
+        write("  " + dim_text("location  ") + red_text("not installed"))
+    else is
+        write("  " + dim_text("location  ") + path)
+    end
+    write("  " + dim_text("via       ") + "cybersec " + f[0] + " [args...]")
+    return 0
+end
+
+fn cmd_search(args: [string], word: string) -> int is
+    if word == "" is
+        write(red_text("error:") + " usage: cybersec search <word>")
+        return 2
+    end
+    let w: string = to_lower(word)
+    let reg: [string] = registry()
+    let mut n: int = 0
+    let mut i: int = 0
+    while i < array_len(reg) is
+        let f: [string] = split(reg[i], "|")
+        if contains(to_lower(f[0] + " " + f[1] + " " + f[3]), w) is
+            tool_row(args, f)
+            n += 1
+        end
+        i += 1
+    end
+    if n == 0 is
+        write(dim_text("  nothing matches '" + word + "'"))
+        return 1
+    end
+    return 0
+end
+
+;; ── dashboard ────────────────────────────────────────────────────────────────
+
+fn dashboard(args: [string]) is
+    banner("cybersec", cs_version(), "HackerOS cybersecurity-tools — one entry point")
+    let reg: [string] = registry()
+    let mut have: int = 0
+    let mut i: int = 0
+    while i < array_len(reg) is
+        let f: [string] = split(reg[i], "|")
+        if locate(args, f[0]) != "" is
+            have += 1
+        end
+        i += 1
+    end
+    write("  " + bold(to_string(have) + "/" + to_string(array_len(reg))) + " tools installed")
+    write("")
+    write(bold("  quick start"))
+    write("  cybersec list                         all tools, grouped by category")
+    write("  cybersec <tool> [args...]             run a tool, e.g. cybersec hashkit hash sha256 hello")
+    write("  cybersec audit quick                  local hardening check (sysharden, sshaudit, userguard, fwcheck)")
+    write("  cybersec audit host --report=r.txt    full local audit with a report file")
+    write("  cybersec audit web --url=https://example.com")
+    write("  cybersec doctor                       what is missing and why")
+    write("  cybersec docs                         interactive documentation")
+    write("")
+    write(dim_text("  cybersec help | cybersec info <tool> | cybersec search <word> | cybersec completion bash"))
+    write(dim_text("  Use only on systems you own or are explicitly authorised to test."))
+end
+
+fn usage() is
+    banner("cybersec", cs_version(), "HackerOS cybersecurity-tools launcher")
+    write("  cybersec                              dashboard")
+    write("  cybersec list [--cat=C] [--lang=h#|hs|hl] [--installed|--missing]")
+    write("  cybersec categories                   tool categories")
+    write("  cybersec search <word>                search names, categories, descriptions")
+    write("  cybersec info <tool>                  description, example, install location")
+    write("  cybersec which <tool>                 path of the tool")
+    write("  cybersec <tool> [args...]             run a tool (exit status is passed through)")
+    write("  cybersec run <tool> [args...]         explicit form of the above")
+    write("  cybersec help <tool>                  the tool's own --help")
+    write("  cybersec audit [quick|host|net|web|full] [--target=HOST] [--url=URL]")
+    write("                 [--report=FILE] [--quiet] [--fail-on=warn|fail]")
+    write("  cybersec doctor                       installed tools and external dependencies")
+    write("  cybersec docs [topic]                 interactive documentation (--list, --text <topic>, --all)")
+    write("  cybersec completion <bash|zsh>        print a shell completion script")
+    write("  cybersec update [--default] [--version=TAG] [--yes]   (re)install the suite from a release")
+    write("  cybersec version")
+    write("")
+    write(dim_text("  Audit profiles: quick = 4 local checks · host = all local audits · net = needs --target"))
+    write(dim_text("                  web = needs --url · full = host + net + web (whatever is given)"))
+    write(dim_text("  Exit status of audit: 0 all PASS, 1 warnings, 2 failures."))
+end
+
+;; ── audit ────────────────────────────────────────────────────────────────────
+
+;; tool|args|condition   (placeholders: TARGET, URL, URLHOST; condition: "", domain, https)
+fn profile_steps(name: string) -> [string] is
+    let quick: [string] = ["sysharden||", "sshaudit||", "userguard||", "fwcheck||"]
+    if name == "quick" is
+        return quick
+    end
+    let host: [string] = ["sysharden||", "sshaudit||", "userguard||", "fwcheck||", "suidscan|scan|", "ratrace||", "cronaudit||", "logsift|auth|", "netwatch|listen|"]
+    if name == "host" is
+        return host
+    end
+    if name == "net" is
+        return ["portwatch|scan TARGET --ports=top|", "dnsshield|check TARGET|domain"]
+    end
+    if name == "web" is
+        return ["hdrcheck|URL|", "robotsaudit|URL|", "phishcheck|url URL|", "tlscheck|URLHOST:443|https"]
+    end
+    if name == "full" is
+        return ["sysharden||", "sshaudit||", "userguard||", "fwcheck||", "suidscan|scan|", "ratrace||", "cronaudit||", "logsift|auth|", "netwatch|listen|", "portwatch|scan TARGET --ports=top|target", "dnsshield|check TARGET|target+domain", "hdrcheck|URL|url", "robotsaudit|URL|url", "phishcheck|url URL|url", "tlscheck|URLHOST:443|url+https"]
+    end
+    return []
+end
+
+fn is_ipv4(s: string) -> bool is
+    return sh("printf %s " + shquote(s) + " | grep -Eq '^[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+$' && echo y || echo n") == "y"
+end
+
+fn url_host(url: string) -> string is
+    return sh("printf %s " + shquote(url) + " | sed -E 's#^[a-zA-Z]+://##; s#[/:?].*##'")
+end
+
+;; does a step's condition hold?  tokens joined with "+"
+fn cond_ok(cond: string, target: string, url: string) -> bool is
+    if cond == "" is
+        return true
+    end
+    let parts: [string] = split(cond, "+")
+    let mut i: int = 0
+    while i < array_len(parts) is
+        let c: string = parts[i]
+        if c == "target" && target == "" is
+            return false
+        end
+        if c == "url" && url == "" is
+            return false
+        end
+        if c == "domain" && (target == "" && url == "" || is_ipv4(target)) is
+            return false
+        end
+        if c == "https" && !starts_with(url, "https://") is
+            return false
+        end
+        i += 1
+    end
+    return true
+end
+
+fn subst(tok: string, target: string, url: string) -> string is
+    let mut t: string = tok
+    t = replace(t, "URLHOST", url_host(url))
+    t = replace(t, "TARGET", target)
+    t = replace(t, "URL", url)
+    return t
+end
+
+fn status_label(rc: int) -> string is
+    if rc == 0 is
+        return green_text("PASS")
+    end
+    if rc == 1 is
+        return yellow_text("WARN")
+    end
+    if rc == 2 is
+        return red_text("FAIL")
+    end
+    if rc == -1 is
+        return dim_text("SKIP")
+    end
+    return red_text("ERR ")
+end
+
+fn run_step(args: [string], tool: string, argstr: string, target: string, url: string, quiet: bool, report: string) -> int is
+    let path: string = locate(args, tool)
+    if path == "" is
+        return -1
+    end
+    let toks: [string] = split(argstr, " ")
+    let mut rest: [string] = []
+    let mut i: int = 0
+    while i < array_len(toks) is
+        if toks[i] != "" is
+            rest = array_push(rest, subst(toks[i], target, url))
+        end
+        i += 1
+    end
+    let line: string = tool_cmdline(path, rest)
+    if report != "" is
+        sh("printf '\\n### %s %s\\n' " + shquote(tool) + " " + shquote(argstr) + " >> " + shquote(report))
+    end
+    let mut full: string = line
+    if quiet && report == "" is
+        full = line + " >/dev/null 2>&1"
+    else if quiet is
+        full = line + " >> " + shquote(report) + " 2>&1"
+    else if report != "" is
+        full = "bash -o pipefail -c " + shquote(line + " 2>&1 | tee -a " + shquote(report))
+    end
+    if !quiet is
+        write("")
+        write(cyan_text("  ━━ " + tool + " " + argstr))
+    end
+    return decode_status(system(full))
+end
+
+fn cmd_audit(args: [string]) -> int is
+    let mut profile: string = positional(args, 2)
+    let target: string = arg_val(args, "--target", "")
+    let url: string = arg_val(args, "--url", "")
+    let report: string = arg_val(args, "--report", "")
+    let quiet: bool = arg_has(args, "--quiet")
+    let fail_on: string = arg_val(args, "--fail-on", "warn")
+    if profile == "" is
+        profile = "quick"
+    end
+    let steps: [string] = profile_steps(profile)
+    if array_len(steps) == 0 is
+        write(red_text("error:") + " unknown profile '" + profile + "' (quick | host | net | web | full)")
+        return 2
+    end
+    if profile == "net" && target == "" is
+        write(red_text("error:") + " profile 'net' needs --target=HOST")
+        return 2
+    end
+    if profile == "web" && url == "" is
+        write(red_text("error:") + " profile 'web' needs --url=https://...")
+        return 2
+    end
+    banner("cybersec audit", cs_version(), "profile " + profile)
+    if report != "" is
+        sh("printf 'cybersec audit — profile %s — %s\\n' " + shquote(profile) + " \"$(date '+%F %T')\" > " + shquote(report))
+    end
+    let mut names: [string] = []
+    let mut codes: [int] = []
+    let mut i: int = 0
+    while i < array_len(steps) is
+        let f: [string] = split(steps[i], "|")
+        if cond_ok(f[2], target, url) is
+            let rc: int = run_step(args, f[0], f[1], target, url, quiet, report)
+            names = array_push(names, f[0])
+            codes = array_push(codes, rc)
+        end
+        i += 1
+    end
+    if report != "" is
+        sh("sed -i 's/\\x1b\\[[0-9;]*m//g' " + shquote(report))
+    end
+    write("")
+    write(bold("  result"))
+    let mut pass: int = 0
+    let mut warn: int = 0
+    let mut fail: int = 0
+    let mut skip: int = 0
+    i = 0
+    while i < array_len(names) is
+        let rc: int = codes[i]
+        write("  " + status_label(rc) + "  " + string_pad_right(names[i], 14) + dim_text(if rc > 2 then "exit " + to_string(rc) else "" end))
+        if rc == 0 is
+            pass += 1
+        else if rc == 1 is
+            warn += 1
+        else if rc == -1 is
+            skip += 1
+        else is
+            fail += 1
+        end
+        i += 1
+    end
+    write(dim_text("  " + string_repeat("─", 58)))
+    let line: string = to_string(pass) + " pass, " + to_string(warn) + " warnings, " + to_string(fail) + " failures, " + to_string(skip) + " skipped"
+    if report != "" is
+        write(dim_text("  report: " + report))
+    end
+    if skip > 0 is
+        write(dim_text("  skipped tools are not installed — see: cybersec doctor"))
+    end
+    if fail > 0 is
+        write("  " + red_text(line))
+        return 2
+    end
+    if warn > 0 && fail_on != "fail" is
+        write("  " + yellow_text(line))
+        return 1
+    end
+    write("  " + green_text(line))
+    return 0
+end
+
+;; ── doctor ───────────────────────────────────────────────────────────────────
+
+;; command|needed by
+fn deps() -> [string] is
+    return [
+        "curl|hdrcheck robotsaudit dnsshield phishcheck",
+        "openssl|tlscheck cryptolab",
+        "ss|netwatch sysharden portwatch",
+        "ip|netmap netwatch",
+        "nft|fwcheck walldesign",
+        "iptables|fwcheck",
+        "tcpdump|jam pcapstat",
+        "iw|wificheck jam",
+        "getcap|suidscan",
+        "sha256sum|fim hashverify",
+        "journalctl|logsift eiq",
+        "unzip|zipbomb-check",
+        "podman|hct bph (or docker)",
+        "hl|pcapstat zipbomb-check hashverify (HackerOS only)",
+        "nmap|netmap (optional)"
+    ]
+end
+
+fn cmd_doctor(args: [string]) -> int is
+    banner("cybersec doctor", cs_version(), "installation check")
+    let reg: [string] = registry()
+    let mut missing: [string] = []
+    let mut have: int = 0
+    let mut i: int = 0
+    while i < array_len(reg) is
+        let f: [string] = split(reg[i], "|")
+        if locate(args, f[0]) != "" is
+            have += 1
+        else is
+            missing = array_push(missing, f[0])
+        end
+        i += 1
+    end
+    write(bold("  tools"))
+    if array_len(missing) == 0 is
+        ok_line("all " + to_string(have) + " tools found")
+    else is
+        warn_line(to_string(have) + "/" + to_string(array_len(reg)) + " found — missing: " + join(missing, " "))
+    end
+    write(bold("  system"))
+    if sh("id -u") == "0" is
+        ok_line("running as root (all checks possible)")
+    else is
+        info_line("not root — some audits (eiq, jam, suidscan, userguard) report less")
+    end
+    write(bold("  external commands"))
+    let ds: [string] = deps()
+    let mut absent: int = 0
+    i = 0
+    while i < array_len(ds) is
+        let f: [string] = split(ds[i], "|")
+        if have_cmd(f[0]) is
+            ok_line(string_pad_right(f[0], 10) + dim_text(f[1]))
+        else is
+            absent += 1
+            warn_line(string_pad_right(f[0], 10) + dim_text("missing — used by: " + f[1]))
+        end
+        i += 1
+    end
+    write(dim_text("  " + string_repeat("─", 58)))
+    if array_len(missing) > 0 is
+        write("  fix:  cybersec update --yes")
+        return 1
+    end
+    if absent > 0 is
+        return 1
+    end
+    return 0
+end
+
+;; ── completion ───────────────────────────────────────────────────────────────
+
+fn tool_names() -> string is
+    let reg: [string] = registry()
+    let mut out: [string] = []
+    let mut i: int = 0
+    while i < array_len(reg) is
+        let f: [string] = split(reg[i], "|")
+        out = array_push(out, f[0])
+        i += 1
+    end
+    return join(out, " ")
+end
+
+fn cmd_completion(shell_name: string) -> int is
+    let cmds: string = "list categories search info which run help audit doctor docs completion update version"
+    if shell_name == "bash" is
+        write("_cybersec() {{")
+        write("  local cur=\"$2\" prev=\"$3\"")
+        write("  if [ \"$COMP_CWORD\" -eq 1 ]; then")
+        write("    COMPREPLY=($(compgen -W \"" + cmds + " " + tool_names() + "\" -- \"$cur\"))")
+        write("  elif [ \"$prev\" = audit ]; then")
+        write("    COMPREPLY=($(compgen -W \"quick host net web full\" -- \"$cur\"))")
+        write("  elif [ \"$prev\" = info ] || [ \"$prev\" = which ] || [ \"$prev\" = run ] || [ \"$prev\" = help ]; then")
+        write("    COMPREPLY=($(compgen -W \"" + tool_names() + "\" -- \"$cur\"))")
+        write("  fi")
+        write("}}")
+        write("complete -F _cybersec cybersec")
+        return 0
+    end
+    if shell_name == "zsh" is
+        write("#compdef cybersec")
+        write("_cybersec() {{")
+        write("  local -a tools cmds")
+        write("  tools=(" + tool_names() + ")")
+        write("  cmds=(" + cmds + ")")
+        write("  if (( CURRENT == 2 )); then")
+        write("    _describe 'command' cmds; _describe 'tool' tools")
+        write("  elif [[ $words[2] == audit ]]; then")
+        write("    compadd quick host net web full")
+        write("  else")
+        write("    compadd $tools")
+        write("  fi")
+        write("}}")
+        write("_cybersec \"$@\"")
+        return 0
+    end
+    write(red_text("error:") + " usage: cybersec completion <bash|zsh>")
+    return 2
+end
+
+;; ── update ───────────────────────────────────────────────────────────────────
+
+fn cmd_update(args: [string]) -> int is
+    let mut flags: string = ""
+    if arg_has(args, "--default") is
+        flags = flags + " --default"
+    end
+    let ver: string = arg_val(args, "--version", "")
+    if ver != "" is
+        flags = flags + " --version " + shquote(ver)
+    end
+    let url: string = "https://raw.githubusercontent.com/HackerOS-Linux-System/cybersecurity-tools/main/scripts/for-editions/install.lua"
+    let cmd: string = "curl -fsSL " + url + " | lua -" + (if flags == "" then "" else " " + flags end)
+    write("  " + dim_text("installer:") + " " + cmd)
+    if !arg_has(args, "--yes") is
+        write(dim_text("  nothing was run — add --yes to execute it (needs curl, lua and write access to the target dir)"))
+        return 0
+    end
+    if !have_cmd("curl") || !have_cmd("lua") is
+        write(red_text("error:") + " curl and lua are required")
+        return 1
+    end
+    return decode_status(system(cmd))
+end
+
+;; ── main ─────────────────────────────────────────────────────────────────────
+
+fn main() is
+    let args: [string] = env_args()
+    let first: string = if array_len(args) > 1 then args[1] else "" end
+    if first == "" is
+        dashboard(args)
+        return
+    end
+    if first == "help" && array_len(args) > 2 is
+        exit(run_tool(args, args[2], ["--help"]))
+    end
+    if first == "help" || first == "--help" || first == "-h" is
+        usage()
+        return
+    end
+    if first == "version" || first == "--version" || first == "-V" is
+        write("cybersec " + cs_version())
+        return
+    end
+    if first == "list" is
+        cmd_list(args)
+        return
+    end
+    if first == "categories" is
+        cmd_categories()
+        return
+    end
+    if first == "search" is
+        exit(cmd_search(args, positional(args, 2)))
+    end
+    if first == "info" is
+        exit(cmd_info(args, positional(args, 2)))
+    end
+    if first == "which" is
+        let p: string = locate(args, positional(args, 2))
+        if p == "" is
+            exit(1)
+        end
+        write(p)
+        return
+    end
+    if first == "audit" is
+        exit(cmd_audit(args))
+    end
+    if first == "doctor" is
+        exit(cmd_doctor(args))
+    end
+    if first == "docs" is
+        exit(docs::run(registry(), tail_from(args, 2), docs_locate))
+    end
+    if first == "completion" is
+        exit(cmd_completion(positional(args, 2)))
+    end
+    if first == "update" is
+        exit(cmd_update(args))
+    end
+    if first == "run" is
+        if array_len(args) < 3 is
+            write(red_text("error:") + " usage: cybersec run <tool> [args...]")
+            exit(2)
+        end
+        exit(run_tool(args, args[2], tail_from(args, 3)))
+    end
+    exit(run_tool(args, first, tail_from(args, 2)))
+end
