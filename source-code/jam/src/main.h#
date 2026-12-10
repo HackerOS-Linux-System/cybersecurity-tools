@@ -1,1 +1,286 @@
+using "2026"
+;; ── cybersec prelude — shared helpers (HackerOS cybersecurity-tools 0.3) ─────
+;; Authorized testing only: run these tools against systems you own or are
+;; explicitly permitted to assess.
 
+fn sh(cmd: string) -> string is
+    return trim(shell(cmd))
+end
+
+fn have_cmd(name: string) -> bool is
+    return sh("command -v " + shquote(name) + " >/dev/null 2>&1 && echo y || echo n") == "y"
+end
+
+fn arg_has(args: [string], flag: string) -> bool is
+    let mut i: int = 1
+    while i < array_len(args) is
+        if args[i] == flag is
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+;; --key=value  or  --key value
+fn arg_val(args: [string], key: string, dflt: string) -> string is
+    let pre: string = key + "="
+    let mut i: int = 1
+    while i < array_len(args) is
+        let a: string = args[i]
+        if starts_with(a, pre) is
+            return string_slice(a, string_len(pre), string_len(a))
+        end
+        if a == key && i + 1 < array_len(args) is
+            return args[i + 1]
+        end
+        i += 1
+    end
+    return dflt
+end
+
+;; n-th positional argument (1-based, flags and their values are not skipped
+;; smartly: a positional is any arg that does not start with "-")
+fn positional(args: [string], n: int) -> string is
+    let mut seen: int = 0
+    let mut i: int = 1
+    while i < array_len(args) is
+        let a: string = args[i]
+        if !starts_with(a, "-") is
+            seen += 1
+            if seen == n is
+                return a
+            end
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn banner(name: string, ver: string, desc: string) is
+    write("")
+    write(cyan_text("  ▌ " + name) + dim_text("  v" + ver + "  ·  " + desc))
+    write(dim_text("  " + string_repeat("─", 58)))
+end
+
+fn ok_line(msg: string) -> int is
+    write("  " + green_text("PASS") + "  " + msg)
+    return 0
+end
+
+fn warn_line(msg: string) -> int is
+    write("  " + yellow_text("WARN") + "  " + msg)
+    return 1
+end
+
+fn bad_line(msg: string) -> int is
+    write("  " + red_text("FAIL") + "  " + msg)
+    return 2
+end
+
+fn info_line(msg: string) is
+    write("  " + cyan_text("INFO") + "  " + msg)
+end
+
+;; severity accumulator: 0 ok, 1 warn, 2 fail  → counts
+fn tally(sev: int, warns: int, fails: int) -> [int] is
+    let mut w: int = warns
+    let mut f: int = fails
+    if sev == 1 is
+        w += 1
+    end
+    if sev == 2 is
+        f += 1
+    end
+    return [w, f]
+end
+
+fn summary(tool: string, checks: int, warns: int, fails: int) -> int is
+    write(dim_text("  " + string_repeat("─", 58)))
+    let line: string = tool + ": " + to_string(checks) + " checks, " + to_string(warns) + " warnings, " + to_string(fails) + " failures"
+    if fails > 0 is
+        write("  " + red_text(line))
+        return 2
+    end
+    if warns > 0 is
+        write("  " + yellow_text(line))
+        return 1
+    end
+    write("  " + green_text(line))
+    return 0
+end
+
+fn read_or(path: string, dflt: string) -> string is
+    if fs_exists(path) is
+        return fs_read(path)
+    end
+    return dflt
+end
+
+fn home_dir() -> string is
+    return env_home()
+end
+
+fn state_dir(tool: string) -> string is
+    let d: string = home_dir() + "/.hackeros/" + tool
+    fs_mkdir_all(d)
+    return d
+end
+
+;; jam — Wi-Fi deauthentication / disassociation FLOOD DETECTOR (defensive)
+;; Usage:
+;;   jam check                                  interface / dependency check
+;;   jam watch --iface=wlan0mon [--secs=30] [--threshold=20]   live capture
+;;   jam analyze FILE.pcap [--threshold=20]     analyse a capture file
+;;   jam analyze --text=FILE [--threshold=20]   analyse saved `tcpdump -e` text
+;; It only LISTENS (passive monitor-mode capture) and counts management frames.
+;; Needs tcpdump and, for live mode, a monitor-mode interface and root.
+;; Exit: 0 quiet · 1 elevated deauth rate · 2 flood detected
+
+fn usage() is
+    banner("jam", "0.2.0", "Wi-Fi deauth flood detector (passive)")
+    write("  jam check")
+    write("  jam watch --iface=wlan0mon [--secs=30] [--threshold=20]")
+    write("  jam analyze FILE.pcap [--threshold=20]")
+    write("  jam analyze --text=FILE [--threshold=20]")
+    write("")
+    write(dim_text("  threshold = frames per source within the window that count as a flood"))
+    write(dim_text("  a flood of forged deauth frames is the usual precursor of evil-twin / handshake capture attacks"))
+end
+
+fn lines_of(s: string) -> [string] is
+    if trim(s) == "" is
+        return []
+    end
+    return split(s, "\n")
+end
+
+;; input: tcpdump -e text on stdin of a shell pipeline; output "count source" rows
+fn count_sources(source_cmd: string) -> [string] is
+    return lines_of(sh(source_cmd + " | grep -Ei 'deauth|disassoc' | grep -oEi 'SA:[0-9a-f:]+' | sed 's/^SA://' | sort | uniq -c | sort -rn | head -10"))
+end
+
+fn row_count(row: string) -> int is
+    let parts: [string] = split(trim(row), " ")
+    let c: string = parts[0]
+    return to_int(c)
+end
+
+fn report(rows: [string], total: int, threshold: int) -> int is
+    banner("jam", "0.2.0", "analysis")
+    if total == 0 is
+        ok_line("no deauthentication / disassociation frames seen")
+        return 0
+    end
+    info_line(to_string(total) + " deauth/disassoc frames in the window")
+    let mut worst: int = 0
+    let mut i: int = 0
+    while i < array_len(rows) is
+        let parts: [string] = split(trim(rows[i]), " ")
+        let cnt: int = row_count(rows[i])
+        let src: string = parts[array_len(parts) - 1]
+        if cnt >= threshold is
+            bad_line(string_pad_right(src, 19) + to_string(cnt) + " frames — flood from this source (possibly forged)")
+            worst = 2
+        else if cnt >= threshold / 4 is
+            warn_line(string_pad_right(src, 19) + to_string(cnt) + " frames — elevated")
+            if worst < 1 is
+                worst = 1
+            end
+        else is
+            ok_line(string_pad_right(src, 19) + to_string(cnt) + " frames")
+        end
+        i += 1
+    end
+    write(dim_text("  " + string_repeat("─", 58)))
+    if worst == 2 is
+        write("  " + red_text("deauth flood detected") + dim_text(" — enable 802.11w (PMF) on your AP; check for rogue APs"))
+    else if worst == 1 is
+        write("  " + yellow_text("elevated deauth activity"))
+    else is
+        write("  " + green_text("deauth rate looks normal"))
+    end
+    return worst
+end
+
+fn main() is
+    let args: [string] = env_args()
+    let cmd: string = positional(args, 1)
+    let threshold: int = to_int(arg_val(args, "--threshold", "20"))
+    if cmd == "" || arg_has(args, "--help") is
+        usage()
+        return
+    end
+    if cmd == "check" is
+        banner("jam", "0.2.0", "environment check")
+        let mut bad: int = 0
+        if have_cmd("tcpdump") is
+            ok_line("tcpdump present")
+        else is
+            warn_line("tcpdump missing (apt install tcpdump)")
+            bad += 1
+        end
+        if have_cmd("iw") is
+            let mons: string = sh("iw dev 2>/dev/null | awk '/Interface/ {{i=$2}} /type monitor/ {{print i}}'")
+            if trim(mons) == "" is
+                warn_line("no interface in monitor mode (e.g. iw dev wlan0 interface add wlan0mon type monitor)")
+                bad += 1
+            else is
+                ok_line("monitor interface: " + trim(mons))
+            end
+        else is
+            warn_line("iw missing")
+            bad += 1
+        end
+        if sh("id -u") != "0" is
+            info_line("live capture needs root")
+        end
+        exit(if bad > 0 then 1 else 0 end)
+    end
+    if cmd == "watch" is
+        let iface: string = arg_val(args, "--iface", "")
+        let secs: string = arg_val(args, "--secs", "30")
+        if iface == "" is
+            write(red_text("error:") + " --iface=<monitor interface> is required")
+            exit(2)
+        end
+        if !have_cmd("tcpdump") is
+            write(red_text("error:") + " tcpdump is required")
+            exit(2)
+        end
+        write(dim_text("  listening on " + iface + " for " + secs + "s (passive) ..."))
+        let src: string = "timeout " + secs + " tcpdump -l -e -n -i " + shquote(iface) + " type mgt subtype deauth or type mgt subtype disassoc 2>/dev/null"
+        let rows: [string] = count_sources(src)
+        let mut total: int = 0
+        let mut i: int = 0
+        while i < array_len(rows) is
+            total += row_count(rows[i])
+            i += 1
+        end
+        exit(report(rows, total, threshold))
+    end
+    if cmd == "analyze" is
+        let tf: string = arg_val(args, "--text", "")
+        let mut src: string = ""
+        if tf != "" is
+            src = "cat " + shquote(tf)
+        else is
+            let file: string = positional(args, 2)
+            if file == "" || !have_cmd("tcpdump") is
+                write(red_text("error:") + " usage: jam analyze FILE.pcap (needs tcpdump) | jam analyze --text=FILE")
+                exit(2)
+            end
+            src = "tcpdump -e -n -r " + shquote(file) + " 2>/dev/null"
+        end
+        let rows: [string] = count_sources(src)
+        let mut total: int = 0
+        let mut i: int = 0
+        while i < array_len(rows) is
+            total += row_count(rows[i])
+            i += 1
+        end
+        exit(report(rows, total, threshold))
+    end
+    usage()
+    exit(2)
+end
