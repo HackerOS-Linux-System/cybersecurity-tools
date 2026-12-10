@@ -1,1 +1,150 @@
+mod pages
+mod topics
+mod render
+mod viewer
 
+;; docs — documentation viewer of cybersecurity-tools.
+;;
+;;   docs::run(registry, args, locate)
+;;     registry  the cybersec tool registry: "name|category|language|description|example"
+;;     args      arguments after `cybersec docs`
+;;     locate    fn(tool) -> path of the installed tool, "" when it is not installed
+;;
+;; Returns the process exit status. Pages live in pages/*.txt; `python3
+;; tools/gen_pages.py` turns them into src/pages.h#.
+
+extern static [c] is
+    fn open(path: string, flags: int) -> int
+    fn dup(fd: int) -> int
+    fn dup2(oldfd: int, newfd: int) -> int
+    fn close(fd: int) -> int
+end
+
+;; The tui library emits harmless "string slice out of bounds (clamped)" warnings on
+;; stderr, which would garble the screen — keep stderr quiet while docs is running.
+fn mute_stderr() -> int is
+    let saved: int = dup(2)
+    let devnull: int = open("/dev/null", 1)
+    if devnull >= 0 is
+        dup2(devnull, 2)
+        close(devnull)
+    end
+    return saved
+end
+
+fn restore_stderr(saved: int) is
+    if saved >= 0 is
+        dup2(saved, 2)
+        close(saved)
+    end
+end
+
+fn usage() is
+    write("cybersec docs — documentation of cybersecurity-tools")
+    write("")
+    write("  cybersec docs                 open the interactive viewer")
+    write("  cybersec docs <topic>         open at a topic (id, title or prefix)")
+    write("  cybersec docs --list          topic ids and titles")
+    write("  cybersec docs --text <topic>  print a topic as plain text")
+    write("  cybersec docs --all           print every topic as plain text")
+end
+
+fn is_terminal() -> bool is
+    let out: string = trim(shell("case \"$(readlink /proc/$PPID/fd/1 2>/dev/null)\" in /dev/pts/*|/dev/tty*) echo y;; *) echo n;; esac"))
+    let inp: string = trim(shell("case \"$(readlink /proc/$PPID/fd/0 2>/dev/null)\" in /dev/pts/*|/dev/tty*) echo y;; *) echo n;; esac"))
+    return out == "y" && inp == "y"
+end
+
+fn pick(all: [topics::Topic], query: string) -> int is
+    let hits: [int] = topics::resolve(all, query)
+    if array_len(hits) == 1 is
+        return hits[0]
+    end
+    if array_len(hits) == 0 is
+        write("docs: no topic matches '" + query + "' — try: cybersec docs --list")
+        return -1
+    end
+    write("docs: '" + query + "' matches several topics:")
+    let mut i: int = 0
+    while i < array_len(hits) is
+        let t: topics::Topic = all[hits[i]]
+        write("  " + t.id + "  —  " + t.title)
+        i += 1
+    end
+    return -2
+end
+
+fn first_positional(args: [string]) -> string is
+    let mut i: int = 0
+    while i < array_len(args) is
+        if !starts_with(args[i], "-") is
+            return args[i]
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn has_flag(args: [string], flag: string) -> bool is
+    let mut i: int = 0
+    while i < array_len(args) is
+        if args[i] == flag is
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+pub fn run(registry: [string], args: [string], locate: fn(string) -> string) -> int is
+    let saved: int = mute_stderr()
+    let rc: int = run_inner(registry, args, locate)
+    restore_stderr(saved)
+    return rc
+end
+
+fn run_inner(registry: [string], args: [string], locate: fn(string) -> string) -> int is
+    if has_flag(args, "--help") || has_flag(args, "-h") is
+        usage()
+        return 0
+    end
+    let all: [topics::Topic] = topics::build(registry, locate)
+    let query: string = first_positional(args)
+
+    if has_flag(args, "--list") || has_flag(args, "-l") is
+        let mut i: int = 0
+        while i < array_len(all) is
+            let t: topics::Topic = all[i]
+            write(string_pad_right(t.id, 16) + string_pad_right(t.group, 13) + t.title)
+            i += 1
+        end
+        return 0
+    end
+    if has_flag(args, "--all") is
+        let mut i: int = 0
+        while i < array_len(all) is
+            let t: topics::Topic = all[i]
+            write(render::render(t.body, 100, false))
+            write("")
+            i += 1
+        end
+        return 0
+    end
+    let mut start: int = 0
+    if query != "" is
+        start = pick(all, query)
+        if start < 0 is
+            return 2
+        end
+    end
+    if has_flag(args, "--text") || !is_terminal() is
+        if query == "" is
+            write("docs: not a terminal — pass a topic, --list or --all")
+            return 2
+        end
+        let t: topics::Topic = all[start]
+        write(render::render(t.body, 100, false))
+        return 0
+    end
+    return viewer::run(all, start)
+end
