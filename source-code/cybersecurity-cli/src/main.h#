@@ -145,8 +145,8 @@ fn registry() -> [string] is
         "sysharden|Linux kernel/network/account hardening audit|H#",
         "jam|Wi-Fi deauth-flood DETECTOR (defensive)|H#",
         "bph|containerised pentest lab (Kali/BlackArch) + own-tools|H#",
-        "eic|kernel installer / variant matcher (chker)|H#",
-        "eiq|CPU microarchitecture → kernel variant matcher|H#",
+        "eic|Isolation Cell: sandbox for untrusted binaries (no-net, trace)|H#",
+        "eiq|Everywhere Is Quiet: log-tampering / anti-forensics detector|H#",
         "eiv|SCADA / IoT / Web3 recon scanner|H#",
         "netwatch|live connection & listening-socket watchdog|H#",
         "wificheck|Wi-Fi/AP configuration sanity checker|H#",
@@ -161,6 +161,15 @@ fn registry() -> [string] is
         "backupaudit|backup existence/age/encryption auditor|HackerScript",
         "licwatch|open-source license & SBOM summarizer|HackerScript",
         "pcapstat|single-file packet capture statistics (Hacker Lang)|HackerLang",
+        "userguard|local accounts audit (UID 0, empty passwords, sudoers, keys)|H#",
+        "suidscan|SUID/SGID, capabilities & world-writable audit with baseline diff|H#",
+        "fwcheck|firewall audit: nftables / iptables / ufw / firewalld|H#",
+        "jwtinspect|JWT decoder & risky-claim checker|HackerScript",
+        "robotsaudit|robots.txt / security.txt exposure checker|HackerScript",
+        "cronaudit|crontab & systemd timer hygiene|HackerScript",
+        "dockerlint|Dockerfile security linter|HackerScript",
+        "typosquat|lookalike-domain generator & resolver check|HackerScript",
+        "hashverify|directory checksum manifest (Hacker Lang)|HackerLang",
         "zipbomb-check|archive expansion-ratio / zip-bomb detector (Hacker Lang)|HackerLang"
     ]
 end
@@ -254,5 +263,12 @@ fn exec_passthru(tool: string, rest: [string]) -> int is
         line = line + " " + shquote(rest[i])
         i += 1
     end
-    return system(line)
+    let st: int = system(line)
+    if st < 0 is
+        return 127
+    end
+    if st % 256 == 0 is
+        return st / 256
+    end
+    return 128 + st % 128
 end
