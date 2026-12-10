@@ -10,8 +10,7 @@
 -> edition => 2026
 
 [layout]
--> src   => .
--> entry => cybersec.h#
+-> src   => src
 
 [build]
 -> link => static
