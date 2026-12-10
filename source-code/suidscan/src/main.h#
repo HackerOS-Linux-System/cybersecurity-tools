@@ -1,0 +1,304 @@
+using "2026"
+;; ── cybersec prelude — shared helpers (HackerOS cybersecurity-tools 0.3) ─────
+;; Authorized testing only: run these tools against systems you own or are
+;; explicitly permitted to assess.
+
+fn sh(cmd: string) -> string is
+    return trim(shell(cmd))
+end
+
+fn have_cmd(name: string) -> bool is
+    return sh("command -v " + shquote(name) + " >/dev/null 2>&1 && echo y || echo n") == "y"
+end
+
+fn arg_has(args: [string], flag: string) -> bool is
+    let mut i: int = 1
+    while i < array_len(args) is
+        if args[i] == flag is
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+;; --key=value  or  --key value
+fn arg_val(args: [string], key: string, dflt: string) -> string is
+    let pre: string = key + "="
+    let mut i: int = 1
+    while i < array_len(args) is
+        let a: string = args[i]
+        if starts_with(a, pre) is
+            return string_slice(a, string_len(pre), string_len(a))
+        end
+        if a == key && i + 1 < array_len(args) is
+            return args[i + 1]
+        end
+        i += 1
+    end
+    return dflt
+end
+
+;; n-th positional argument (1-based, flags and their values are not skipped
+;; smartly: a positional is any arg that does not start with "-")
+fn positional(args: [string], n: int) -> string is
+    let mut seen: int = 0
+    let mut i: int = 1
+    while i < array_len(args) is
+        let a: string = args[i]
+        if !starts_with(a, "-") is
+            seen += 1
+            if seen == n is
+                return a
+            end
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn banner(name: string, ver: string, desc: string) is
+    write("")
+    write(cyan_text("  ▌ " + name) + dim_text("  v" + ver + "  ·  " + desc))
+    write(dim_text("  " + string_repeat("─", 58)))
+end
+
+fn ok_line(msg: string) -> int is
+    write("  " + green_text("PASS") + "  " + msg)
+    return 0
+end
+
+fn warn_line(msg: string) -> int is
+    write("  " + yellow_text("WARN") + "  " + msg)
+    return 1
+end
+
+fn bad_line(msg: string) -> int is
+    write("  " + red_text("FAIL") + "  " + msg)
+    return 2
+end
+
+fn info_line(msg: string) is
+    write("  " + cyan_text("INFO") + "  " + msg)
+end
+
+;; severity accumulator: 0 ok, 1 warn, 2 fail  → counts
+fn tally(sev: int, warns: int, fails: int) -> [int] is
+    let mut w: int = warns
+    let mut f: int = fails
+    if sev == 1 is
+        w += 1
+    end
+    if sev == 2 is
+        f += 1
+    end
+    return [w, f]
+end
+
+fn summary(tool: string, checks: int, warns: int, fails: int) -> int is
+    write(dim_text("  " + string_repeat("─", 58)))
+    let line: string = tool + ": " + to_string(checks) + " checks, " + to_string(warns) + " warnings, " + to_string(fails) + " failures"
+    if fails > 0 is
+        write("  " + red_text(line))
+        return 2
+    end
+    if warns > 0 is
+        write("  " + yellow_text(line))
+        return 1
+    end
+    write("  " + green_text(line))
+    return 0
+end
+
+fn read_or(path: string, dflt: string) -> string is
+    if fs_exists(path) is
+        return fs_read(path)
+    end
+    return dflt
+end
+
+fn home_dir() -> string is
+    return env_home()
+end
+
+fn state_dir(tool: string) -> string is
+    let d: string = home_dir() + "/.hackeros/" + tool
+    fs_mkdir_all(d)
+    return d
+end
+
+;; suidscan — SUID / SGID / file-capability / world-writable audit
+;; Usage: suidscan [scan] [--paths=/usr:/bin:/sbin:/opt] [--save] [--diff]
+;;   --save   store the current SUID/SGID list as baseline
+;;   --diff   report entries that are not in the stored baseline (FAIL)
+;; Exit: 0 clean · 1 warnings · 2 failures
+
+fn lines_of(s: string) -> [string] is
+    if trim(s) == "" is
+        return []
+    end
+    return split(s, "\n")
+end
+
+fn base_name(path: string) -> string is
+    let parts: [string] = split(path, "/")
+    return parts[array_len(parts) - 1]
+end
+
+;; normal on a desktop / server
+fn known_good() -> [string] is
+    return ["passwd", "chsh", "chfn", "gpasswd", "newgrp", "su", "sudo", "sudoedit", "mount", "umount", "fusermount", "fusermount3", "ping", "ping6", "chage", "expiry", "unix_chkpwd", "crontab", "wall", "write", "ssh-agent", "dotlockfile", "mount.nfs", "pam_extrausers_chkpwd", "ssh-keysign", "Xorg.wrap", "newuidmap", "newgidmap", "at", "locate", "plocate", "mlocate", "bsd-write", "mail-lock", "mail-unlock", "mail-touchlock", "traceroute6.iputils", "dbus-daemon-launch-helper", "polkit-agent-helper-1", "chrome-sandbox", "snap-confine", "pkexec"]
+end
+
+;; classic GTFOBins escalation vectors — a SUID bit here is a root shell
+fn dangerous() -> [string] is
+    return ["bash", "sh", "dash", "zsh", "find", "vim", "vi", "nano", "less", "more", "man", "awk", "gawk", "nmap", "python", "python3", "perl", "ruby", "php", "lua", "cp", "mv", "tar", "zip", "env", "tee", "dd", "docker", "node", "gdb", "strace", "ltrace", "openssl", "wget", "curl", "xxd", "base64", "systemctl", "ip", "busybox"]
+end
+
+fn in_list(items: [string], x: string) -> bool is
+    let mut i: int = 0
+    while i < array_len(items) is
+        if items[i] == x is
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+fn main() is
+    let args: [string] = env_args()
+    let paths: string = arg_val(args, "--paths", "/usr:/bin:/sbin:/opt:/home:/tmp:/var:/srv")
+    banner("suidscan", "0.1.0", "SUID / SGID / capabilities audit")
+    let st: string = state_dir("suidscan")
+    let base_file: string = st + "/baseline.txt"
+    let mut w: int = 0
+    let mut f: int = 0
+    let mut n: int = 0
+
+    let mut find_cmd: string = "find"
+    let ps: [string] = split(paths, ":")
+    let mut i: int = 0
+    while i < array_len(ps) is
+        if fs_exists(ps[i]) is
+            find_cmd = find_cmd + " " + shquote(ps[i])
+        end
+        i += 1
+    end
+    find_cmd = find_cmd + " -xdev -type f \\( -perm -4000 -o -perm -2000 \\) 2>/dev/null | sort"
+    let found: [string] = lines_of(sh(find_cmd))
+    info_line(to_string(array_len(found)) + " SUID/SGID files in " + paths)
+
+    write(bold("  SUID / SGID"))
+    let good: [string] = known_good()
+    let bad: [string] = dangerous()
+    let mut unknown: int = 0
+    i = 0
+    while i < array_len(found) is
+        let p: string = found[i]
+        let b: string = base_name(p)
+        let mode: string = sh("stat -c '%a %U' " + shquote(p))
+        n += 1
+        if starts_with(p, "/tmp/") || starts_with(p, "/var/tmp/") || starts_with(p, "/dev/shm/") || starts_with(p, "/home/") is
+            let t: [int] = tally(bad_line("SUID/SGID in a user-writable location: " + p + " (" + mode + ")"), w, f)
+            w = t[0]
+            f = t[1]
+        else if in_list(bad, b) is
+            let t: [int] = tally(bad_line("escalation-capable binary has SUID/SGID: " + p + " (" + mode + ")"), w, f)
+            w = t[0]
+            f = t[1]
+        else if sh("find " + shquote(p) + " -perm -0002") != "" is
+            let t: [int] = tally(bad_line("SUID/SGID and world-writable: " + p), w, f)
+            w = t[0]
+            f = t[1]
+        else if !in_list(good, b) is
+            unknown += 1
+            let t: [int] = tally(warn_line("not in the known-good list: " + p + " (" + mode + ")"), w, f)
+            w = t[0]
+            f = t[1]
+        end
+        i += 1
+    end
+    if unknown == 0 && f == 0 is
+        ok_line("all SUID/SGID files are known system binaries")
+    end
+
+    write(bold("  file capabilities"))
+    if have_cmd("getcap") is
+        let caps: [string] = lines_of(sh("getcap -r /usr /bin /sbin /opt 2>/dev/null"))
+        n += 1
+        let mut risky: int = 0
+        i = 0
+        while i < array_len(caps) is
+            let c: string = caps[i]
+            if contains(c, "cap_setuid") || contains(c, "cap_sys_admin") || contains(c, "cap_dac_override") || contains(c, "cap_sys_ptrace") || contains(c, "cap_setgid") is
+                risky += 1
+                let t: [int] = tally(warn_line("powerful capability: " + c), w, f)
+                w = t[0]
+                f = t[1]
+            end
+            i += 1
+        end
+        if risky == 0 is
+            ok_line(to_string(array_len(caps)) + " capability entries, none gives root-equivalent power")
+        end
+    else is
+        info_line("getcap not installed — capability audit skipped")
+    end
+
+    write(bold("  world-writable"))
+    n += 1
+    let wwdirs: [string] = lines_of(sh("find /etc /usr /bin /sbin -xdev -type f -perm -0002 2>/dev/null | head -20"))
+    if array_len(wwdirs) > 0 is
+        let t: [int] = tally(bad_line(to_string(array_len(wwdirs)) + " world-writable system file(s), e.g. " + wwdirs[0]), w, f)
+        w = t[0]
+        f = t[1]
+    else is
+        ok_line("no world-writable files under /etc /usr /bin /sbin")
+    end
+
+    if arg_has(args, "--diff") is
+        write(bold("  baseline diff"))
+        n += 1
+        if !fs_exists(base_file) is
+            let t: [int] = tally(warn_line("no baseline yet — run: suidscan --save"), w, f)
+            w = t[0]
+            f = t[1]
+        else is
+            let mut cur: string = ""
+            i = 0
+            while i < array_len(found) is
+                cur = cur + found[i] + "\n"
+                i += 1
+            end
+            let added: [string] = lines_of(sh("printf %s " + shquote(cur) + " | sort | comm -13 " + shquote(base_file) + " -"))
+            let gone: [string] = lines_of(sh("printf %s " + shquote(cur) + " | sort | comm -23 " + shquote(base_file) + " -"))
+            i = 0
+            while i < array_len(added) is
+                let t: [int] = tally(bad_line("NEW since baseline: " + added[i]), w, f)
+                w = t[0]
+                f = t[1]
+                i += 1
+            end
+            i = 0
+            while i < array_len(gone) is
+                info_line("gone since baseline: " + gone[i])
+                i += 1
+            end
+            if array_len(added) == 0 is
+                ok_line("no new SUID/SGID files since the baseline")
+            end
+        end
+    end
+    if arg_has(args, "--save") is
+        let mut cur: string = ""
+        i = 0
+        while i < array_len(found) is
+            cur = cur + found[i] + "\n"
+            i += 1
+        end
+        sh("printf %s " + shquote(cur) + " | sort > " + shquote(base_file))
+        info_line("baseline saved: " + base_file)
+    end
+    exit(summary("suidscan", n, w, f))
+end
