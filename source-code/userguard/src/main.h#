@@ -1,0 +1,264 @@
+using "2026"
+;; ── cybersec prelude — shared helpers (HackerOS cybersecurity-tools 0.3) ─────
+;; Authorized testing only: run these tools against systems you own or are
+;; explicitly permitted to assess.
+
+fn sh(cmd: string) -> string is
+    return trim(shell(cmd))
+end
+
+fn have_cmd(name: string) -> bool is
+    return sh("command -v " + shquote(name) + " >/dev/null 2>&1 && echo y || echo n") == "y"
+end
+
+fn arg_has(args: [string], flag: string) -> bool is
+    let mut i: int = 1
+    while i < array_len(args) is
+        if args[i] == flag is
+            return true
+        end
+        i += 1
+    end
+    return false
+end
+
+;; --key=value  or  --key value
+fn arg_val(args: [string], key: string, dflt: string) -> string is
+    let pre: string = key + "="
+    let mut i: int = 1
+    while i < array_len(args) is
+        let a: string = args[i]
+        if starts_with(a, pre) is
+            return string_slice(a, string_len(pre), string_len(a))
+        end
+        if a == key && i + 1 < array_len(args) is
+            return args[i + 1]
+        end
+        i += 1
+    end
+    return dflt
+end
+
+;; n-th positional argument (1-based, flags and their values are not skipped
+;; smartly: a positional is any arg that does not start with "-")
+fn positional(args: [string], n: int) -> string is
+    let mut seen: int = 0
+    let mut i: int = 1
+    while i < array_len(args) is
+        let a: string = args[i]
+        if !starts_with(a, "-") is
+            seen += 1
+            if seen == n is
+                return a
+            end
+        end
+        i += 1
+    end
+    return ""
+end
+
+fn banner(name: string, ver: string, desc: string) is
+    write("")
+    write(cyan_text("  ▌ " + name) + dim_text("  v" + ver + "  ·  " + desc))
+    write(dim_text("  " + string_repeat("─", 58)))
+end
+
+fn ok_line(msg: string) -> int is
+    write("  " + green_text("PASS") + "  " + msg)
+    return 0
+end
+
+fn warn_line(msg: string) -> int is
+    write("  " + yellow_text("WARN") + "  " + msg)
+    return 1
+end
+
+fn bad_line(msg: string) -> int is
+    write("  " + red_text("FAIL") + "  " + msg)
+    return 2
+end
+
+fn info_line(msg: string) is
+    write("  " + cyan_text("INFO") + "  " + msg)
+end
+
+;; severity accumulator: 0 ok, 1 warn, 2 fail  → counts
+fn tally(sev: int, warns: int, fails: int) -> [int] is
+    let mut w: int = warns
+    let mut f: int = fails
+    if sev == 1 is
+        w += 1
+    end
+    if sev == 2 is
+        f += 1
+    end
+    return [w, f]
+end
+
+fn summary(tool: string, checks: int, warns: int, fails: int) -> int is
+    write(dim_text("  " + string_repeat("─", 58)))
+    let line: string = tool + ": " + to_string(checks) + " checks, " + to_string(warns) + " warnings, " + to_string(fails) + " failures"
+    if fails > 0 is
+        write("  " + red_text(line))
+        return 2
+    end
+    if warns > 0 is
+        write("  " + yellow_text(line))
+        return 1
+    end
+    write("  " + green_text(line))
+    return 0
+end
+
+fn read_or(path: string, dflt: string) -> string is
+    if fs_exists(path) is
+        return fs_read(path)
+    end
+    return dflt
+end
+
+fn home_dir() -> string is
+    return env_home()
+end
+
+fn state_dir(tool: string) -> string is
+    let d: string = home_dir() + "/.hackeros/" + tool
+    fs_mkdir_all(d)
+    return d
+end
+
+;; userguard — local accounts audit for HackerOS
+;; Usage: userguard [--min-uid=1000]
+;; Exit: 0 clean · 1 warnings · 2 failures
+
+fn lines_of(s: string) -> [string] is
+    if trim(s) == "" is
+        return []
+    end
+    return split(s, "\n")
+end
+
+fn joined(items: [string]) -> string is
+    let mut out: string = ""
+    let mut i: int = 0
+    while i < array_len(items) is
+        if i > 0 is
+            out = out + ", "
+        end
+        out = out + items[i]
+        i += 1
+    end
+    return out
+end
+
+fn main() is
+    let args: [string] = env_args()
+    let min_uid: string = arg_val(args, "--min-uid", "1000")
+    banner("userguard", "0.1.0", "local accounts audit")
+    let mut w: int = 0
+    let mut f: int = 0
+    let mut n: int = 0
+    let is_root: bool = sh("id -u") == "0"
+
+    write(bold("  accounts"))
+    let uid0: [string] = lines_of(sh("awk -F: '$3==0 && $1!=\"root\" {{print $1}}' /etc/passwd"))
+    n += 1
+    if array_len(uid0) > 0 is
+        let t: [int] = tally(bad_line("extra UID 0 accounts: " + joined(uid0)), w, f)
+        w = t[0]
+        f = t[1]
+    else is
+        ok_line("only root has UID 0")
+    end
+    let dup: [string] = lines_of(sh("cut -d: -f3 /etc/passwd | sort -n | uniq -d"))
+    n += 1
+    if array_len(dup) > 0 is
+        let t: [int] = tally(warn_line("duplicate UIDs: " + joined(dup)), w, f)
+        w = t[0]
+        f = t[1]
+    else is
+        ok_line("no duplicate UIDs")
+    end
+    let sysshell: [string] = lines_of(sh("awk -F: -v m=" + min_uid + " '$3>0 && $3<m && $7!~/(nologin|false|sync|shutdown|halt)$/ && $7!=\"\" {{print $1}}' /etc/passwd"))
+    n += 1
+    if array_len(sysshell) > 0 is
+        let t: [int] = tally(warn_line("system accounts with a login shell: " + joined(sysshell)), w, f)
+        w = t[0]
+        f = t[1]
+    else is
+        ok_line("system accounts have no login shell")
+    end
+
+    write(bold("  passwords"))
+    n += 1
+    if !is_root is
+        info_line("not root — /etc/shadow checks skipped")
+    else is
+        let empty: [string] = lines_of(sh("awk -F: '$2==\"\" {{print $1}}' /etc/shadow"))
+        if array_len(empty) > 0 is
+            let t: [int] = tally(bad_line("empty password: " + joined(empty)), w, f)
+            w = t[0]
+            f = t[1]
+        else is
+            ok_line("no empty passwords")
+        end
+        let weak: [string] = lines_of(sh("awk -F: '$2 ~ /^\\$1\\$/ {{print $1}}' /etc/shadow"))
+        n += 1
+        if array_len(weak) > 0 is
+            let t: [int] = tally(bad_line("MD5-crypt hashes: " + joined(weak)), w, f)
+            w = t[0]
+            f = t[1]
+        else is
+            ok_line("no MD5-crypt password hashes")
+        end
+        let noage: [string] = lines_of(sh("awk -F: -v m=" + min_uid + " 'NR==FNR {{ if ($3>=m && $7!~/(nologin|false)$/) u[$1]=1; next }} ($1 in u) && $2 !~ /^[!*]/ && ($5==\"\" || $5==99999) {{print $1}}' /etc/passwd /etc/shadow"))
+        n += 1
+        if array_len(noage) > 0 is
+            let t: [int] = tally(warn_line("passwords never expire: " + joined(noage)), w, f)
+            w = t[0]
+            f = t[1]
+        else is
+            ok_line("password ageing is set for login users")
+        end
+    end
+
+    write(bold("  privileges"))
+    let nopw: [string] = lines_of(sh("cat /etc/sudoers /etc/sudoers.d/* 2>/dev/null | grep -v '^[[:space:]]*#' | grep NOPASSWD"))
+    n += 1
+    if array_len(nopw) > 0 is
+        let t: [int] = tally(warn_line(to_string(array_len(nopw)) + " sudoers rule(s) with NOPASSWD"), w, f)
+        w = t[0]
+        f = t[1]
+    else is
+        ok_line("no NOPASSWD sudoers rules (or sudoers unreadable)")
+    end
+    let admins: string = sh("getent group sudo wheel admin 2>/dev/null | cut -d: -f4 | tr ',' '\\n' | sort -u | tr '\\n' ' '")
+    n += 1
+    if trim(admins) == "" is
+        ok_line("no users in sudo/wheel/admin groups")
+    else is
+        info_line("admin group members: " + trim(admins))
+    end
+
+    write(bold("  home directories and keys"))
+    let homes: string = "awk -F: -v m=" + min_uid + " '$3>=m && $7!~/(nologin|false)$/ {{print $6}}' /etc/passwd"
+    let ww: [string] = lines_of(sh(homes + " | while read h; do [ -d \"$h\" ] && find \"$h\" -maxdepth 0 -perm -0002; done"))
+    n += 1
+    if array_len(ww) > 0 is
+        let t: [int] = tally(bad_line("world-writable home: " + joined(ww)), w, f)
+        w = t[0]
+        f = t[1]
+    else is
+        ok_line("no world-writable home directories")
+    end
+    let keys: [string] = lines_of(sh(homes + " | while read h; do [ -f \"$h/.ssh/authorized_keys\" ] && find \"$h/.ssh/authorized_keys\" -perm /022; done"))
+    n += 1
+    if array_len(keys) > 0 is
+        let t: [int] = tally(bad_line("authorized_keys writable by group/others: " + joined(keys)), w, f)
+        w = t[0]
+        f = t[1]
+    else is
+        ok_line("authorized_keys permissions are tight")
+    end
+    exit(summary("userguard", n, w, f))
+end
