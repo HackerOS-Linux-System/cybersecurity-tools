@@ -1,0 +1,22 @@
+[package]
+-> name        => cybersec
+-> version     => 0.3.0
+-> description => One command for the whole HackerOS cybersecurity-tools suite: run, audit, document.
+-> authors     => ["HackerOS Team <hackeros068@gmail.com>"]
+-> license     => Apache-2.0
+-> lang        => h#
+
+[edition]
+-> edition => 2026
+
+[layout]
+-> src   => .
+-> entry => cybersec.h#
+
+[build]
+-> link => static
+
+[dependencies]
+-> tui => newest
+-> docs
+--> path => ../docs
