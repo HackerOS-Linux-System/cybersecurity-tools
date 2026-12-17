@@ -893,15 +893,16 @@ fn cmd_update(args: [string]) -> int is
     if ver != "" is
         flags = flags + " --version " + shquote(ver)
     end
-    let url: string = "https://raw.githubusercontent.com/HackerOS-Linux-System/cybersecurity-tools/main/scripts/for-editions/install.lua"
-    let cmd: string = "curl -fsSL " + url + " | lua -" + (if flags == "" then "" else " " + flags end)
+    let url: string = "https://raw.githubusercontent.com/HackerOS-Linux-System/cybersecurity-tools/main/scripts/for-editions/install.wren"
+    ;; wren nie czyta skryptu ze stdin — pobieramy do katalogu tymczasowego, potem sprzątamy
+    let cmd: string = "d=$(mktemp -d /tmp/cybersec-update.XXXXXX) && curl -fsSL -o \"$d/install.wren\" " + url + " && wren \"$d/install.wren\"" + flags + "; r=$?; rm -rf \"$d\"; exit $r"
     write("  " + dim_text("installer:") + " " + cmd)
     if !arg_has(args, "--yes") is
-        write(dim_text("  nothing was run — add --yes to execute it (needs curl, lua and write access to the target dir)"))
+        write(dim_text("  nothing was run — add --yes to execute it (needs curl, wren and write access to the target dir)"))
         return 0
     end
-    if !have_cmd("curl") || !have_cmd("lua") is
-        write(red_text("error:") + " curl and lua are required")
+    if !have_cmd("curl") || !have_cmd("wren") is
+        write(red_text("error:") + " curl and wren are required")
         return 1
     end
     return decode_status(system(cmd))
