@@ -8,7 +8,7 @@ name: Build pack.tar.gz
 #   -  cybersec (wrapper/cybersec.h#)             the one-command launcher, with the docs viewer
 #      (docs/, H# + the bit.io tui library, fetched by bit) linked in
 # The archive layout is flat (binaries at the top level), which is what
-# scripts/for-editions/install.lua expects.
+# scripts/for-editions/install.wren expects.
 
 on:
   push:
