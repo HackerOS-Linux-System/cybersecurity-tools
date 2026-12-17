@@ -1,249 +1,205 @@
-#!/usr/bin/env lua
--- ─────────────────────────────────────────────────────────────────────────────
--- HackerOS cybersecurity-tools — installer for editions (live-build hooks)
---
---   lua install.lua              full install:
---                                  download pack.tar.gz, unpack it, chmod a+x on
---                                  everything, copy the contents to /usr/local/bin/
---
---   lua install.lua --default    minimal install:
---                                  only `hct` and `cybersec` are taken from the
---                                  archive (chmod a+x) and put in /usr/bin/ —
---                                  everything else in the archive is ignored
---
---   lua install.lua --version X  use release X instead of the VERSION below
---   lua install.lua --help
---
--- Written for a live-build chroot hook: no tty, no sudo, a bare PATH, root user.
--- Works on Lua 5.1 – 5.4 / LuaJIT. Only needs: tar, gzip and curl (or wget).
--- Exit code 0 = installed, non-zero = failed (so the hook fails the build).
---
--- Environment overrides (mostly for testing):
---   CYBERSEC_VERSION   release tag            (default: VERSION below)
---   CYBERSEC_URL       full URL of the pack   (default: the GitHub release URL)
---   CYBERSEC_BIN_DIR   full-install target    (default: /usr/local/bin)
---   CYBERSEC_USR_DIR   --default target       (default: /usr/bin)
--- ─────────────────────────────────────────────────────────────────────────────
+#!/usr/bin/env wren
+// ─────────────────────────────────────────────────────────────────────────────
+// HackerOS cybersecurity-tools — installer for editions (live-build hooks)
+//
+//   wren install.wren              full install:
+//                                    download pack.tar.gz, unpack it, chmod a+x on
+//                                    everything, copy the contents to /usr/local/bin/
+//
+//   wren install.wren --default    minimal install:
+//                                    only `hct` and `cybersec` are taken from the
+//                                    archive (chmod a+x) and put in /usr/bin/ —
+//                                    everything else in the archive is ignored
+//
+//   wren install.wren --version X  use release X instead of the VERSION below
+//   wren install.wren --help
+//
+// Written for a live-build chroot hook: no tty, no sudo, a bare PATH, root user.
+// Needs the HackerOS build of Wren (HackerOS repo: tools/wren/install-wren.sh),
+// tar, gzip and curl (or wget).
+// Exit code 0 = installed, non-zero = failed (so the hook fails the build).
+//
+// Environment overrides (mostly for testing):
+//   CYBERSEC_VERSION   release tag            (default: VERSION below)
+//   CYBERSEC_URL       full URL of the pack   (default: the GitHub release URL)
+//   CYBERSEC_BIN_DIR   full-install target    (default: /usr/local/bin)
+//   CYBERSEC_USR_DIR   --default target       (default: /usr/bin)
+// ─────────────────────────────────────────────────────────────────────────────
+import "os" for Process
 
--- Release of HackerOS-Linux-System/cybersecurity-tools to install.
--- It is used verbatim as the tag in the URL, so write it exactly as the tag is
--- named on GitHub (e.g. "0.2" or "v0.2").
-local VERSION = "v0.1"
+// Release of HackerOS-Linux-System/cybersecurity-tools to install.
+// It is used verbatim as the tag in the URL, so write it exactly as the tag is
+// named on GitHub (e.g. "0.2" or "v0.2").
+var VERSION = "v0.1"
 
-local REPO_URL    = "https://github.com/HackerOS-Linux-System/cybersecurity-tools"
-local PACK_NAME   = "pack.tar.gz"
-local FULL_DIR    = "/usr/local/bin"
-local DEFAULT_DIR = "/usr/bin"
+var REPO_URL = "https://github.com/HackerOS-Linux-System/cybersecurity-tools"
+var PACK_NAME = "pack.tar.gz"
+var FULL_DIR = "/usr/local/bin"
+var DEFAULT_DIR = "/usr/bin"
 
--- Files kept by `--default` (matched by file name, wherever they sit in the archive).
-local DEFAULT_FILES = { "hct", "cybersec" }
+// Files kept by `--default` (matched by file name, wherever they sit in the archive).
+var DEFAULT_FILES = ["hct", "cybersec"]
 
--- ── helpers ──────────────────────────────────────────────────────────────────
+// ── helpers ──────────────────────────────────────────────────────────────────
+var log = Fn.new {|msg| System.write("[cybersec-install] " + msg + "\n") }
+var warn = Fn.new {|msg| Process.eprint("[cybersec-install] warning: " + msg + "\n") }
+var die = Fn.new {|msg, code|
+  Process.eprint("[cybersec-install] ERROR: " + msg + "\n")
+  Process.exit(code)
+}
+// Quote a string for /bin/sh.
+var sq = Fn.new {|s| "'" + s.replace("'", "'\\''") + "'" }
+// Runs a shell command. Returns true on exit code 0.
+var sh = Fn.new {|cmd| Process.system(cmd) == 0 }
+// stdout of a command, trimmed.
+var capture = Fn.new {|cmd| Process.capture(cmd + " 2>/dev/null").trim(" \t\n\r\x0b\x0c") }
+var have = Fn.new {|tool| sh.call("command -v " + sq.call(tool) + " >/dev/null 2>&1") }
+var getenvOr = Fn.new {|name, fallback|
+  var v = Process.env(name)
+  return v == null || v == "" ? fallback : v
+}
 
-local function log(msg)  io.stdout:write("[cybersec-install] " .. msg .. "\n") end
-local function warn(msg) io.stderr:write("[cybersec-install] warning: " .. msg .. "\n") end
-local function die(msg, code)
-  io.stderr:write("[cybersec-install] ERROR: " .. msg .. "\n")
-  os.exit(code or 1)
-end
+// ── arguments ────────────────────────────────────────────────────────────────
+var usage = Fn.new {
+  System.write("Usage: wren install.wren [--default] [--version X] [--help]\n\n" +
+    "  (no flags)     unpack the whole pack to /usr/local/bin/ (everything chmod a+x)\n" +
+    "  --default      take only hct and cybersec from the pack -> /usr/bin/ (chmod a+x)\n" +
+    "  --version X    install release X instead of the built-in VERSION (" + VERSION + ")\n" +
+    "  -h, --help     this text\n")
+}
 
--- Quote a string for /bin/sh.
-local function sq(s)
-  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
-end
+var defaultMode = false
+var version = getenvOr.call("CYBERSEC_VERSION", VERSION)
 
--- Runs a shell command. Returns true on exit code 0.
--- (os.execute returns a number in Lua 5.1 and true/nil,"exit",code in 5.2+.)
-local function sh(cmd)
-  local a, _, c = os.execute(cmd)
-  if type(a) == "number" then return a == 0 end
-  if a == true then return true end
-  return c == 0
-end
-
--- stdout of a command, trimmed.
-local function capture(cmd)
-  local p = io.popen(cmd .. " 2>/dev/null")
-  if not p then return "" end
-  local out = p:read("*a") or ""
-  p:close()
-  return (out:gsub("^%s+", ""):gsub("%s+$", ""))
-end
-
-local function have(tool)
-  return sh("command -v " .. sq(tool) .. " >/dev/null 2>&1")
-end
-
-local function getenv_or(name, default)
-  local v = os.getenv(name)
-  if v == nil or v == "" then return default end
-  return v
-end
-
--- ── arguments ────────────────────────────────────────────────────────────────
-
-local function usage()
-  io.stdout:write([[
-Usage: lua install.lua [--default] [--version X] [--help]
-
-  (no flags)     unpack the whole pack to /usr/local/bin/ (everything chmod a+x)
-  --default      take only hct and cybersec from the pack -> /usr/bin/ (chmod a+x)
-  --version X    install release X instead of the built-in VERSION (]] .. VERSION .. [[)
-  -h, --help     this text
-]])
-end
-
-local default_mode = false
-local version      = getenv_or("CYBERSEC_VERSION", VERSION)
-
-do
-  local a = arg or {}
-  local i = 1
-  while i <= #a do
-    local v = a[i]
-    if v == "--default" then
-      default_mode = true
-    elseif v == "--version" then
-      i = i + 1
-      if not a[i] or a[i] == "" then die("--version needs a value", 2) end
-      version = a[i]
-    elseif v:match("^%-%-version=") then
-      version = v:gsub("^%-%-version=", "")
-      if version == "" then die("--version needs a value", 2) end
-    elseif v == "-h" or v == "--help" then
-      usage()
-      os.exit(0)
-    else
-      io.stderr:write("[cybersec-install] unknown argument: " .. v .. "\n")
-      usage()
-      os.exit(2)
-    end
+var args = Process.arguments
+var i = 0
+while (i < args.count) {
+  var v = args[i]
+  if (v == "--default") {
+    defaultMode = true
+  } else if (v == "--version") {
     i = i + 1
-  end
-end
+    if (i >= args.count || args[i] == "") die.call("--version needs a value", 2)
+    version = args[i]
+  } else if (v.startsWith("--version=")) {
+    version = v.replace("--version=", "")
+    if (version == "") die.call("--version needs a value", 2)
+  } else if (v == "-h" || v == "--help") {
+    usage.call()
+    Process.exit(0)
+  } else {
+    Process.eprint("[cybersec-install] unknown argument: " + v + "\n")
+    usage.call()
+    Process.exit(2)
+  }
+  i = i + 1
+}
 
-local url = getenv_or("CYBERSEC_URL", REPO_URL .. "/releases/download/" .. version .. "/" .. PACK_NAME)
-local target_dir
-if default_mode then
-  target_dir = getenv_or("CYBERSEC_USR_DIR", DEFAULT_DIR)
-else
-  target_dir = getenv_or("CYBERSEC_BIN_DIR", FULL_DIR)
-end
+var url = getenvOr.call("CYBERSEC_URL", REPO_URL + "/releases/download/" + version + "/" + PACK_NAME)
+var targetDir = defaultMode ? getenvOr.call("CYBERSEC_USR_DIR", DEFAULT_DIR) :
+                              getenvOr.call("CYBERSEC_BIN_DIR", FULL_DIR)
 
--- ── temporary workspace (always cleaned up) ──────────────────────────────────
+// ── temporary workspace (always cleaned up) ──────────────────────────────────
+var tmp = capture.call("mktemp -d /tmp/cybersec-install.XXXXXX")
+if (tmp == "") tmp = capture.call("mktemp -d /var/tmp/cybersec-install.XXXXXX")
+if (tmp == "") die.call("cannot create a temporary directory (is /tmp writable?)", 1)
 
-local tmp = capture("mktemp -d /tmp/cybersec-install.XXXXXX")
-if tmp == "" then tmp = capture("mktemp -d /var/tmp/cybersec-install.XXXXXX") end
-if tmp == "" then die("cannot create a temporary directory (is /tmp writable?)") end
+var cleanup = Fn.new { sh.call("rm -rf " + sq.call(tmp)) }
+// Fail path that still removes the temp dir.
+var fail = Fn.new {|msg|
+  cleanup.call()
+  die.call(msg, 1)
+}
 
-local function cleanup()
-  sh("rm -rf " .. sq(tmp))
-end
+// ── 1. download ──────────────────────────────────────────────────────────────
+var pack = tmp + "/" + PACK_NAME
+var staging = tmp + "/unpacked"
 
--- Fail path that still removes the temp dir.
-local function fail(msg)
-  cleanup()
-  die(msg)
-end
+log.call("release " + version + (defaultMode ? "  (--default: hct + cybersec only)" : ""))
+log.call("downloading " + url)
 
--- ── 1. download ──────────────────────────────────────────────────────────────
+var downloaded = false
+if (have.call("curl")) {
+  downloaded = sh.call("curl -fsSL --retry 5 --retry-delay 3 --retry-connrefused " +
+                       "--connect-timeout 30 -o " + sq.call(pack) + " " + sq.call(url))
+} else if (have.call("wget")) {
+  downloaded = sh.call("wget -q --tries=5 --waitretry=3 --timeout=30 -O " + sq.call(pack) + " " + sq.call(url))
+} else {
+  fail.call("neither curl nor wget is available in this environment")
+}
+if (!downloaded) {
+  fail.call("download failed: " + url + " (no network / DNS in the chroot, or release " +
+            version + " has no " + PACK_NAME + ")")
+}
 
-local pack    = tmp .. "/" .. PACK_NAME
-local staging = tmp .. "/unpacked"
+// ── 2. unpack to a staging directory ─────────────────────────────────────────
+if (!sh.call("tar -tzf " + sq.call(pack) + " >/dev/null 2>&1")) {
+  fail.call(PACK_NAME + " is not a valid gzip tarball")
+}
+if (!sh.call("mkdir -p " + sq.call(staging))) fail.call("cannot create " + staging)
+if (!sh.call("tar -xzf " + sq.call(pack) + " -C " + sq.call(staging) + " --no-same-owner")) {
+  fail.call("cannot unpack " + PACK_NAME)
+}
 
-log("release " .. version .. (default_mode and "  (--default: hct + cybersec only)" or ""))
-log("downloading " .. url)
+// ── 3a. --default: only hct and cybersec -> /usr/bin ─────────────────────────
+if (defaultMode) {
+  if (!sh.call("mkdir -p " + sq.call(targetDir))) fail.call("cannot create " + targetDir)
 
-local downloaded = false
-if have("curl") then
-  downloaded = sh("curl -fsSL --retry 5 --retry-delay 3 --retry-connrefused " ..
-                  "--connect-timeout 30 -o " .. sq(pack) .. " " .. sq(url))
-elseif have("wget") then
-  downloaded = sh("wget -q --tries=5 --waitretry=3 --timeout=30 -O " .. sq(pack) .. " " .. sq(url))
-else
-  fail("neither curl nor wget is available in this environment")
-end
-if not downloaded then
-  fail("download failed: " .. url .. " (no network / DNS in the chroot, or release " ..
-       version .. " has no " .. PACK_NAME .. ")")
-end
-
--- ── 2. unpack to a staging directory ─────────────────────────────────────────
-
-if not sh("tar -tzf " .. sq(pack) .. " >/dev/null 2>&1") then
-  fail(PACK_NAME .. " is not a valid gzip tarball")
-end
-if not sh("mkdir -p " .. sq(staging)) then fail("cannot create " .. staging) end
-if not sh("tar -xzf " .. sq(pack) .. " -C " .. sq(staging) .. " --no-same-owner") then
-  fail("cannot unpack " .. PACK_NAME)
-end
-
--- ── 3a. --default: only hct and cybersec -> /usr/bin ─────────────────────────
-
-if default_mode then
-  if not sh("mkdir -p " .. sq(target_dir)) then fail("cannot create " .. target_dir) end
-
-  local installed = 0
-  for _, name in ipairs(DEFAULT_FILES) do
-    -- the first regular file with that name, wherever it is in the archive
-    local found = capture("find " .. sq(staging) .. " -type f -name " .. sq(name) .. " | head -n 1")
-    if found == "" then
-      warn("'" .. name .. "' is not in " .. PACK_NAME)
-    else
-      if not sh("chmod a+x " .. sq(found)) then fail("chmod a+x failed for " .. name) end
-      -- `cp` onto a running binary fails with "Text file busy": copy beside it, then rename.
-      local dest = target_dir .. "/" .. name
-      local ok = sh("cp -f " .. sq(found) .. " " .. sq(dest .. ".new")) and
-                 sh("chmod a+x " .. sq(dest .. ".new")) and
-                 sh("mv -f " .. sq(dest .. ".new") .. " " .. sq(dest))
-      if not ok then
-        sh("rm -f " .. sq(dest .. ".new"))
-        fail("cannot install " .. name .. " to " .. target_dir)
-      end
-      log("installed " .. dest)
+  var installed = 0
+  for (name in DEFAULT_FILES) {
+    // the first regular file with that name, wherever it is in the archive
+    var found = capture.call("find " + sq.call(staging) + " -type f -name " + sq.call(name) + " | head -n 1")
+    if (found == "") {
+      warn.call("'" + name + "' is not in " + PACK_NAME)
+    } else {
+      if (!sh.call("chmod a+x " + sq.call(found))) fail.call("chmod a+x failed for " + name)
+      // `cp` onto a running binary fails with "Text file busy": copy beside it, then rename.
+      var dest = targetDir + "/" + name
+      var ok = sh.call("cp -f " + sq.call(found) + " " + sq.call(dest + ".new")) &&
+               sh.call("chmod a+x " + sq.call(dest + ".new")) &&
+               sh.call("mv -f " + sq.call(dest + ".new") + " " + sq.call(dest))
+      if (!ok) {
+        sh.call("rm -f " + sq.call(dest + ".new"))
+        fail.call("cannot install " + name + " to " + targetDir)
+      }
+      log.call("installed " + dest)
       installed = installed + 1
-    end
-  end
+    }
+  }
 
-  cleanup()
-  if installed == 0 then
-    die("none of: " .. table.concat(DEFAULT_FILES, ", ") .. " found in the archive")
-  end
-  log("done (" .. installed .. "/" .. #DEFAULT_FILES .. ")")
-  os.exit(0)
-end
+  cleanup.call()
+  if (installed == 0) die.call("none of: " + DEFAULT_FILES.join(", ") + " found in the archive", 1)
+  log.call("done (%(installed)/%(DEFAULT_FILES.count))")
+  Process.exit(0)
+}
 
--- ── 3b. full install: everything -> /usr/local/bin ───────────────────────────
+// ── 3b. full install: everything -> /usr/local/bin ───────────────────────────
+// chmod a+x on every unpacked file BEFORE it is placed in the target directory
+if (!sh.call("chmod -R a+x " + sq.call(staging))) fail.call("chmod a+x failed")
 
--- chmod a+x on every unpacked file BEFORE it is placed in the target directory
-if not sh("chmod -R a+x " .. sq(staging)) then fail("chmod a+x failed") end
+// an archive packed as `pack/…` (one wrapper directory) is flattened one level
+var root = staging
+if (capture.call("ls -A " + sq.call(staging) + " | wc -l") == "1") {
+  var only = capture.call("ls -A " + sq.call(staging))
+  var path = sq.call(staging + "/" + only)
+  if (sh.call("test -d " + path + " && test ! -L " + path)) root = staging + "/" + only
+}
 
--- an archive packed as `pack/…` (one wrapper directory) is flattened one level
-local root = staging
-do
-  local n_top = tonumber(capture("ls -A " .. sq(staging) .. " | wc -l")) or 0
-  if n_top == 1 then
-    local only = capture("ls -A " .. sq(staging))
-    if sh("test -d " .. sq(staging .. "/" .. only) .. " && test ! -L " .. sq(staging .. "/" .. only)) then
-      root = staging .. "/" .. only
-    end
-  end
-end
+var count = Num.fromString(capture.call("ls -A " + sq.call(root) + " | wc -l"))
+if (count == null || count == 0) fail.call(PACK_NAME + " is empty")
 
-if (tonumber(capture("ls -A " .. sq(root) .. " | wc -l")) or 0) == 0 then
-  fail(PACK_NAME .. " is empty")
-end
+if (!sh.call("mkdir -p " + sq.call(targetDir))) fail.call("cannot create " + targetDir)
+// "/." copies the content (dotfiles included); -f overwrites an older version of a tool
+if (!sh.call("cp -rf " + sq.call(root) + "/. " + sq.call(targetDir) + "/")) {
+  fail.call("cannot copy files to " + targetDir)
+}
 
-if not sh("mkdir -p " .. sq(target_dir)) then fail("cannot create " .. target_dir) end
--- "/." copies the content (dotfiles included); -f overwrites an older version of a tool
-if not sh("cp -rf " .. sq(root) .. "/. " .. sq(target_dir) .. "/") then
-  fail("cannot copy files to " .. target_dir)
-end
+log.call("installed into " + targetDir + ":")
+var listing = capture.call("cd " + sq.call(root) + " && find . -type f | sed 's|^\\./||' | sort")
+for (line in listing.split("\n")) {
+  if (line != "") log.call("  " + line)
+}
 
-log("installed into " .. target_dir .. ":")
-local listing = capture("cd " .. sq(root) .. " && find . -type f | sed 's|^\\./||' | sort")
-for line in listing:gmatch("[^\n]+") do log("  " .. line) end
-
-cleanup()
-log("done")
-os.exit(0)
+cleanup.call()
+log.call("done")
+Process.exit(0)
