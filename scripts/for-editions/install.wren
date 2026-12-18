@@ -15,7 +15,7 @@
 //   wren install.wren --help
 //
 // Written for a live-build chroot hook: no tty, no sudo, a bare PATH, root user.
-// Needs the HackerOS build of Wren (HackerOS repo: tools/wren/install-wren.sh),
+// Needs plain wren-console as `wren` (HackerOS repo: tools/wren/install-wren.sh),
 // tar, gzip and curl (or wget).
 // Exit code 0 = installed, non-zero = failed (so the hook fails the build).
 //
@@ -26,6 +26,7 @@
 //   CYBERSEC_USR_DIR   --default target       (default: /usr/bin)
 // ─────────────────────────────────────────────────────────────────────────────
 import "os" for Process
+import "io" for File, Stdout, Stderr
 
 // Release of HackerOS-Linux-System/cybersecurity-tools to install.
 // It is used verbatim as the tag in the URL, so write it exactly as the tag is
@@ -41,22 +42,45 @@ var DEFAULT_DIR = "/usr/bin"
 var DEFAULT_FILES = ["hct", "cybersec"]
 
 // ── helpers ──────────────────────────────────────────────────────────────────
-var log = Fn.new {|msg| System.write("[cybersec-install] " + msg + "\n") }
-var warn = Fn.new {|msg| Process.eprint("[cybersec-install] warning: " + msg + "\n") }
-var die = Fn.new {|msg, code|
-  Process.eprint("[cybersec-install] ERROR: " + msg + "\n")
+// Process.exec has no shell, no stdin and reports 0 for a signal-killed child, so:
+// run through /bin/sh, give it our stdin and report 128+n for a signal.
+var system = Fn.new {|cmd|
+  Stdout.flush()
+  var inner = "if (: </proc/%(Process.pid)/fd/0) 2>/dev/null; then exec </proc/%(Process.pid)/fd/0; fi\n" + cmd
+  // the outer shell survives a signal that kills the inner one and turns it into 128+n
+  return Process.exec("/bin/sh", ["-c", "/bin/sh -c \"$1\"\nexit $?", "sh", inner])
+}
+var quit = Fn.new {|code|
+  Stdout.flush()
   Process.exit(code)
+}
+var eprint = Fn.new {|text|
+  Stdout.flush()
+  Stderr.write(text)
+}
+var log = Fn.new {|msg| System.write("[cybersec-install] " + msg + "\n") }
+var warn = Fn.new {|msg| eprint.call("[cybersec-install] warning: " + msg + "\n") }
+var die = Fn.new {|msg, code|
+  eprint.call("[cybersec-install] ERROR: " + msg + "\n")
+  quit.call(code)
 }
 // Quote a string for /bin/sh.
 var sq = Fn.new {|s| "'" + s.replace("'", "'\\''") + "'" }
 // Runs a shell command. Returns true on exit code 0.
-var sh = Fn.new {|cmd| Process.system(cmd) == 0 }
-// stdout of a command, trimmed.
-var capture = Fn.new {|cmd| Process.capture(cmd + " 2>/dev/null").trim(" \t\n\r\x0b\x0c") }
+var sh = Fn.new {|cmd| system.call(cmd) == 0 }
+// stdout of a command, trimmed (through a private temp dir; there are no pipes in exec()).
+var capture = Fn.new {|cmd|
+  var dir = "/tmp/.cybersec-cap-%(Process.pid)"
+  if (!sh.call("mkdir -m 700 '" + dir + "'")) die.call("cannot create " + dir, 1)
+  sh.call("(\n" + cmd + " 2>/dev/null\n) > '" + dir + "/out'")
+  var out = File.exists(dir + "/out") ? File.read(dir + "/out") : ""
+  sh.call("rm -rf '" + dir + "'")
+  return out.trim(" \t\n\r\x0b\x0c")
+}
 var have = Fn.new {|tool| sh.call("command -v " + sq.call(tool) + " >/dev/null 2>&1") }
 var getenvOr = Fn.new {|name, fallback|
-  var v = Process.env(name)
-  return v == null || v == "" ? fallback : v
+  var v = capture.call("printf '\%s' \"$" + name + "\"")
+  return v == "" ? fallback : v
 }
 
 // ── arguments ────────────────────────────────────────────────────────────────
@@ -86,11 +110,11 @@ while (i < args.count) {
     if (version == "") die.call("--version needs a value", 2)
   } else if (v == "-h" || v == "--help") {
     usage.call()
-    Process.exit(0)
+    quit.call(0)
   } else {
-    Process.eprint("[cybersec-install] unknown argument: " + v + "\n")
+    eprint.call("[cybersec-install] unknown argument: " + v + "\n")
     usage.call()
-    Process.exit(2)
+    quit.call(2)
   }
   i = i + 1
 }
@@ -170,7 +194,7 @@ if (defaultMode) {
   cleanup.call()
   if (installed == 0) die.call("none of: " + DEFAULT_FILES.join(", ") + " found in the archive", 1)
   log.call("done (%(installed)/%(DEFAULT_FILES.count))")
-  Process.exit(0)
+  quit.call(0)
 }
 
 // ── 3b. full install: everything -> /usr/local/bin ───────────────────────────
@@ -202,4 +226,4 @@ for (line in listing.split("\n")) {
 
 cleanup.call()
 log.call("done")
-Process.exit(0)
+quit.call(0)
